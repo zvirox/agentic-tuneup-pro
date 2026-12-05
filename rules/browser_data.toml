@@ -1,0 +1,155 @@
+[[rule]]
+id = "chrome-cookies"
+name = "Google Chrome Cookies"
+category = "browser"
+description = "Session and tracking cookies stored by visited sites"
+paths = ["~/.config/google-chrome/*/Network/Cookies", "~/.config/google-chrome/*/Cookies"]
+requires_closed = ["google-chrome", "chrome"]
+risk_tier = 2
+explanation = "Cookies keep you signed in and remember preferences. Domains you list in the cookie keep-list are preserved; everything else is signed out. Saved passwords are never touched."
+keep_domains = ["github.com", "google.com"]
+
+[[rule]]
+id = "firefox-cookies"
+name = "Mozilla Firefox Cookies"
+category = "browser"
+description = "Session and tracking cookies stored by visited sites"
+paths = ["~/.mozilla/firefox/*/cookies.sqlite"]
+requires_closed = ["firefox", "firefox-bin"]
+risk_tier = 2
+explanation = "Cookies keep you signed in and remember preferences. Domains you list in the cookie keep-list are preserved; everything else is signed out. Saved passwords in logins.json are never touched."
+keep_domains = ["github.com", "google.com"]
+
+[[rule]]
+id = "chromium-cache"
+name = "Chromium Browser Cache"
+category = "browser"
+description = "Web page cache, cached images, and code cache in Chromium"
+paths = ["~/.cache/chromium/*/Cache/**", "~/.cache/chromium/*/Code Cache/**", "~/.config/chromium/*/Service Worker/CacheStorage/**"]
+requires_closed = ["chromium", "chromium-browser"]
+risk_tier = 2
+explanation = "Temporary web cache. Chromium rebuilds it on the next visit. Passwords and keyrings are never touched."
+
+[[rule]]
+id = "chromium-cookies"
+name = "Chromium Cookies"
+category = "browser"
+description = "Session and tracking cookies stored by visited sites"
+paths = ["~/.config/chromium/*/Cookies", "~/.config/chromium/*/Network/Cookies"]
+requires_closed = ["chromium", "chromium-browser"]
+risk_tier = 2
+explanation = "Cookies keep you signed in. Domains you list in the cookie keep-list are preserved; everything else is signed out. Passwords are never touched."
+keep_domains = ["github.com", "google.com"]
+
+[[rule]]
+id = "edge-cache"
+name = "Microsoft Edge Cache"
+category = "browser"
+description = "Web page cache and code cache in Microsoft Edge"
+paths = ["~/.cache/microsoft-edge/*/Cache/**", "~/.cache/microsoft-edge/*/Code Cache/**"]
+requires_closed = ["microsoft-edge", "msedge"]
+risk_tier = 2
+explanation = "Temporary web cache. Edge rebuilds it on the next visit. Passwords and keyrings are never touched."
+
+[[rule]]
+id = "edge-cookies"
+name = "Microsoft Edge Cookies"
+category = "browser"
+description = "Session and tracking cookies stored by visited sites"
+paths = ["~/.config/microsoft-edge/*/Network/Cookies", "~/.config/microsoft-edge/*/Cookies"]
+requires_closed = ["microsoft-edge", "msedge"]
+risk_tier = 2
+explanation = "Cookies keep you signed in. Domains you list in the cookie keep-list are preserved; everything else is signed out. Passwords are never touched."
+keep_domains = ["github.com", "google.com"]
+
+[[rule]]
+id = "opera-cache"
+name = "Opera Browser Cache"
+category = "browser"
+description = "Web page cache and code cache in Opera"
+paths = ["~/.cache/opera/*/Cache/**", "~/.config/opera/Cache/**"]
+requires_closed = ["opera"]
+risk_tier = 2
+explanation = "Temporary web cache. Opera rebuilds it on the next visit. Passwords are never touched."
+
+[[rule]]
+id = "opera-cookies"
+name = "Opera Cookies"
+category = "browser"
+description = "Session and tracking cookies stored by visited sites"
+paths = ["~/.config/opera/Cookies", "~/.config/opera/Network/Cookies"]
+requires_closed = ["opera"]
+risk_tier = 2
+explanation = "Cookies keep you signed in. Domains you list in the cookie keep-list are preserved; everything else is signed out. Passwords are never touched."
+keep_domains = ["github.com", "google.com"]
+
+[[rule]]
+id = "vivaldi-cache"
+name = "Vivaldi Browser Cache"
+category = "browser"
+description = "Web page cache and code cache in Vivaldi"
+paths = ["~/.cache/vivaldi/*/Cache/**", "~/.config/vivaldi/*/Service Worker/CacheStorage/**"]
+requires_closed = ["vivaldi", "vivaldi-stable"]
+risk_tier = 2
+explanation = "Temporary web cache. Vivaldi rebuilds it on the next visit. Passwords are never touched."
+
+[[rule]]
+id = "vivaldi-cookies"
+name = "Vivaldi Cookies"
+category = "browser"
+description = "Session and tracking cookies stored by visited sites"
+paths = ["~/.config/vivaldi/*/Network/Cookies", "~/.config/vivaldi/*/Cookies"]
+requires_closed = ["vivaldi", "vivaldi-stable"]
+risk_tier = 2
+explanation = "Cookies keep you signed in. Domains you list in the cookie keep-list are preserved; everything else is signed out. Passwords are never touched."
+keep_domains = ["github.com", "google.com"]
+
+[[rule]]
+id = "flatpak-chrome-cache"
+name = "Flatpak Chrome Cache"
+category = "browser"
+description = "Cache of Chrome running inside the Flatpak sandbox"
+paths = ["~/.var/app/com.google.Chrome/cache/google-chrome/*/Cache/**", "~/.var/app/com.google.Chrome/config/google-chrome/*/Service Worker/CacheStorage/**"]
+requires_closed = ["com.google.Chrome"]
+risk_tier = 2
+explanation = "Temporary web cache within the Flatpak sandbox. Rebuilt on the next visit. Passwords are never touched."
+
+[[rule]]
+id = "flatpak-firefox-cache"
+name = "Flatpak Firefox Cache"
+category = "browser"
+description = "Cache of Firefox running inside the Flatpak sandbox"
+paths = ["~/.var/app/org.mozilla.firefox/cache/mozilla/firefox/*/cache2/**"]
+requires_closed = ["org.mozilla.firefox"]
+risk_tier = 2
+explanation = "Temporary web cache within the Flatpak sandbox. Rebuilt on the next visit. Passwords in logins.json are never touched."
+
+[[rule]]
+id = "snap-chromium-cache"
+name = "Snap Chromium Cache"
+category = "browser"
+description = "Cache of Chromium running inside the Snap sandbox"
+paths = ["~/snap/chromium/common/.cache/chromium/*/Cache/**"]
+requires_closed = ["chromium"]
+risk_tier = 2
+explanation = "Temporary web cache within the Snap sandbox. Rebuilt on the next visit. Passwords are never touched."
+
+[[rule]]
+id = "browsing-history"
+name = "Browsing History"
+category = "browser"
+description = "Local history database listing visited URLs and past downloads"
+paths = ["~/.config/google-chrome/*/History", "~/.config/chromium/*/History", "~/.mozilla/firefox/*/places.sqlite", "~/.config/microsoft-edge/*/History"]
+requires_closed = ["google-chrome", "chrome", "chromium", "chromium-browser", "firefox", "firefox-bin", "microsoft-edge"]
+risk_tier = 2
+explanation = "One database lists visited URLs and previous downloads; clearing it removes both. The downloaded files themselves stay on disk. Quarantined rather than deleted, so restorable. Bookmarks, saved passwords and autofill entries are never touched."
+
+[[rule]]
+id = "session-storage"
+name = "Website Session Storage"
+category = "browser"
+description = "Per-site data stored by web applications between visits"
+paths = ["~/.config/google-chrome/*/Local Storage/leveldb/**", "~/.config/chromium/*/Local Storage/leveldb/**", "~/.config/microsoft-edge/*/Local Storage/leveldb/**", "~/.config/BraveSoftware/Brave-Browser/*/Local Storage/leveldb/**"]
+requires_closed = ["google-chrome", "chrome", "chromium", "chromium-browser", "microsoft-edge", "brave"]
+risk_tier = 2
+explanation = "Session Storage holds in-progress form data and site preferences. Clearing it signs you out of individual sites and may clear unsaved shopping carts. Quarantined, so restorable."

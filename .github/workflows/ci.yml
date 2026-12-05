@@ -32,6 +32,9 @@ jobs:
       - name: Linear style check
         run: cd app && npm run check:linear
 
+      - name: IPC honesty tests
+        run: cd app && npm run test
+
   rust:
     name: Rust (fmt · clippy · test)
     runs-on: ubuntu-24.04

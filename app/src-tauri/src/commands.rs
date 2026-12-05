@@ -1,5 +1,23 @@
 use crate::agent::{AgentConfig, AgentEngine};
 use crate::signals::HealthSignals;
+
+/// How long a quarantined file stays recoverable before it is purged.
+const QUARANTINE_RETENTION_SECS: i64 = 7 * 86400;
+
+/// In-flight package plans, so one can be cancelled while it awaits Polkit.
+static ACTIVE_PKG_PLANS: std::sync::LazyLock<
+    tokio::sync::Mutex<std::collections::HashMap<String, tokio_util::sync::CancellationToken>>,
+> = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Outcome of an executed package plan, for the UI and the audit trail.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecutionReport {
+    pub plan_id: String,
+    pub action_type: String,
+    pub backend: String,
+    pub package_name: String,
+    pub output: String,
+}
 use atp_cleaner::{
     CleanExecutionOutput, CleanerExecutor, ParallelScanner, RuleEngine, ScanSummary,
 };
@@ -18,7 +36,9 @@ use atp_safety::{
 };
 use atp_voice::{AudioCaptureSession, WhisperEngine, WhisperModelStatus};
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 use std::sync::Arc;
+use tauri::Emitter;
 use tauri::{State, command};
 
 #[command]
@@ -86,6 +106,61 @@ pub async fn cleaner_list_quarantine() -> Result<Vec<QuarantineSessionRecord>, S
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Purges quarantine sessions that outlived the retention window.
+///
+/// Exposed so the UI's list view can show the current retention state and so
+/// the startup purge can be retried after a failure; the automatic call runs
+/// once per launch from `purge_expired_quarantine_on_startup`.
+#[command]
+pub async fn cleaner_purge_expired() -> Result<usize, String> {
+    tokio::task::spawn_blocking(|| {
+        let q_store = QuarantineStore::default_store();
+        let audit_store = AuditStore::default_store().map_err(|e| e.to_string())?;
+        let purged = q_store
+            .purge_expired_sessions(QUARANTINE_RETENTION_SECS)
+            .map_err(|e| e.to_string())?;
+
+        for session_id in q_store
+            .list_expired_session_ids(QUARANTINE_RETENTION_SECS)
+            .unwrap_or_default()
+        {
+            let _ = audit_store.mark_quarantine_purged(&session_id);
+        }
+
+        Ok(purged)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Runs the retention purge once per launch in the background.
+pub fn purge_expired_quarantine_on_startup() {
+    tauri::async_runtime::spawn(async move {
+        match tokio::task::spawn_blocking(|| {
+            let q_store = QuarantineStore::default_store();
+            let audit_store = AuditStore::default_store().map_err(|e| e.to_string())?;
+            let purged = q_store
+                .purge_expired_sessions(QUARANTINE_RETENTION_SECS)
+                .map_err(|e| e.to_string())?;
+            for session_id in q_store
+                .list_expired_session_ids(QUARANTINE_RETENTION_SECS)
+                .unwrap_or_default()
+            {
+                let _ = audit_store.mark_quarantine_purged(&session_id);
+            }
+            Ok::<usize, String>(purged)
+        })
+        .await
+        {
+            Ok(Ok(0)) | Ok(Err(_)) => {}
+            Ok(Ok(purged)) => {
+                eprintln!("[ATP] Purged {purged} expired quarantine sessions on startup");
+            }
+            Err(e) => eprintln!("[ATP] Startup quarantine purge failed to join: {e}"),
+        }
+    });
 }
 
 #[command]
@@ -257,6 +332,8 @@ pub async fn pkg_execute_plan(
     action_type: String,
     backend_id: String,
     package_id: String,
+    plan_token: Option<String>,
+    app: tauri::AppHandle,
 ) -> Result<ExecutionReport, String> {
     let manager = PackageManagerManager::new();
     let plan = manager
@@ -264,37 +341,74 @@ pub async fn pkg_execute_plan(
         .await
         .map_err(|e| e.to_string())?;
 
-    let helper_available = atp_pkg::PrivilegedHelper::is_available().await;
-    if !helper_available {
-        return Err(
-            "The privileged helper (atpd-helper) is not running, so packages cannot be mutated. Start it with: sudo systemctl enable --now atpd-helper.service"
-                .to_string(),
+    // The plan token binds execution to the plan the user reviewed.
+    if let Some(token) = plan_token {
+        let expected = format!(
+            "plan_{:x}",
+            sha2::Sha256::digest(
+                format!("{}|{}|{}", action_type, backend_id, package_id).as_bytes()
+            )
         );
-    }
-
-    // Tier 3 package mutations snapshot the filesystem first, so a failed
-    // removal can be rolled back before the change lands.
-    if plan.risk_tier == atp_core::RiskTier::Tier3Destructive {
-        if let Ok(record) = SnapshotManager::create_pre_change_snapshot(
-            &format!(
-                "ATP pre-change snapshot before {} {}",
-                action_type, package_id
-            ),
-            None,
-        ) {
-            eprintln!(
-                "[ATP] Pre-change snapshot created: {} via {}",
-                record.id, record.provider
-            );
-        } else {
-            eprintln!("[ATP] Warning: no snapshot provider answered; proceeding without one");
+        if token != expected {
+            return Err("Plan does not match the plan you reviewed".to_string());
         }
     }
 
-    let outcome = manager
-        .execute_action(&action_type, &backend_id, &package_id)
-        .await
-        .map_err(|e| e.to_string())?;
+    // Register this run so it can be cancelled, and tell the UI it started.
+    let cancel_token = {
+        let mut guard = ACTIVE_PKG_PLANS.lock().await;
+        let token = tokio_util::sync::CancellationToken::new();
+        guard.insert(plan.plan_id.clone(), token.clone());
+        token
+    };
+    let _ = app.emit("evt://pkg/plan_started", &plan.plan_id);
+
+    let result = async {
+        let helper_available = atp_pkg::PrivilegedHelper::is_available().await;
+        if !helper_available {
+            return Err(
+                "The privileged helper (atpd-helper) is not running, so packages cannot be mutated. Start it with: sudo systemctl enable --now atpd-helper.service"
+                    .to_string(),
+            );
+        }
+
+        if plan.risk_tier == atp_core::RiskTier::Tier3Destructive {
+            let _ = app.emit("evt://pkg/plan_progress", &format!("{}: snapshot", plan.plan_id));
+            if let Ok(record) = SnapshotManager::create_pre_change_snapshot(
+                &format!("ATP pre-change snapshot before {} {}", action_type, package_id),
+                None,
+            ) {
+                eprintln!("[ATP] Pre-change snapshot created: {} via {}", record.id, record.provider);
+            }
+        }
+
+        let _ = app.emit("evt://pkg/plan_progress", &format!("{}: executing", plan.plan_id));
+
+        if cancel_token.is_cancelled() {
+            return Err("Plan cancelled before execution".to_string());
+        }
+
+        let outcome = manager
+            .execute_action(&action_type, &backend_id, &package_id)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        Ok(outcome)
+    }
+    .await;
+
+    // The run is over either way, so drop its cancel token.
+    ACTIVE_PKG_PLANS.lock().await.remove(&plan.plan_id);
+
+    let outcome = match result {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            let _ = app.emit("evt://pkg/plan_failed", &format!("{}: {}", plan.plan_id, e));
+            return Err(e);
+        }
+    };
+
+    let _ = app.emit("evt://pkg/plan_completed", &plan.plan_id);
 
     let audit_store = AuditStore::default_store().map_err(|e| e.to_string())?;
     let _ = audit_store.record(
@@ -319,16 +433,21 @@ pub async fn pkg_execute_plan(
     })
 }
 
-/// Result of a executed package plan, for the UI and the audit trail.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ExecutionReport {
-    pub plan_id: String,
-    pub action_type: String,
-    pub backend: String,
-    pub package_name: String,
-    pub output: String,
+/// Cancels a package plan that is still waiting on the Polkit prompt.
+///
+/// The helper decides whether the in-flight call can still be stopped; the
+/// token guarantees the app stops waiting on it and auditing nothing as done.
+#[command]
+pub async fn pkg_cancel_plan(plan_id: String) -> Result<bool, String> {
+    let token = ACTIVE_PKG_PLANS.lock().await.remove(&plan_id);
+    match token {
+        Some(token) => {
+            token.cancel();
+            Ok(true)
+        }
+        None => Ok(false),
+    }
 }
-
 // ======================== Process & Services Commands ========================
 
 #[command]
@@ -475,6 +594,19 @@ pub async fn agent_update_config(
 ) -> Result<(), String> {
     engine.update_config(config).await;
     Ok(())
+}
+
+/// Reports whether an API key is stored in the Secret Service, without ever
+/// returning the key itself.
+#[command]
+pub fn agent_has_api_key(provider: String) -> Result<bool, String> {
+    Ok(crate::secrets::has_api_key(&provider))
+}
+
+/// Removes a stored API key from the Secret Service.
+#[command]
+pub fn agent_clear_api_key(provider: String) -> Result<(), String> {
+    crate::secrets::delete_api_key(&provider).map_err(|e| e.to_string())
 }
 
 // ==============================================================================

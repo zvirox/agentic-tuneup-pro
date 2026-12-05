@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod agent;
+mod agent_eval;
 mod commands;
+mod secrets;
 mod signals;
 
 use agent::AgentEngine;
@@ -66,6 +68,9 @@ fn main() {
     let agent_engine = Arc::new(AgentEngine::new(dispatcher.clone()));
     let voice_session = Arc::new(AudioCaptureSession::new());
 
+    // Enforce quarantine retention before the UI renders stale sessions.
+    commands::purge_expired_quarantine_on_startup();
+
     tauri::Builder::default()
         .manage(monitor)
         .manage(agent_engine)
@@ -101,6 +106,7 @@ fn main() {
             commands::cleaner_scan,
             commands::cleaner_execute_clean,
             commands::cleaner_list_quarantine,
+            commands::cleaner_purge_expired,
             commands::cleaner_restore_quarantine,
             commands::cleaner_purge_quarantine,
             commands::safety_get_audit_log,
@@ -112,6 +118,7 @@ fn main() {
             commands::pkg_audit_orphans,
             commands::pkg_prepare_action,
             commands::pkg_execute_plan,
+            commands::pkg_cancel_plan,
             commands::proc_list,
             commands::proc_list_groups,
             commands::proc_kill,
@@ -127,6 +134,8 @@ fn main() {
             commands::agent_abort,
             commands::agent_get_config,
             commands::agent_update_config,
+            commands::agent_has_api_key,
+            commands::agent_clear_api_key,
             commands::diagnostic_run_analysis,
             commands::diagnostic_apply_fix,
             commands::snapshot_detect,

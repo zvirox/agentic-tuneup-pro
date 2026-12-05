@@ -50,6 +50,7 @@ export function AppsView({
     packageId: string;
   } | null>(null);
   const [executingPlan, setExecutingPlan] = useState(false);
+  const [planProgress, setPlanProgress] = useState<string | null>(null);
 
   const loadData = async () => {
     setLoading(true);
@@ -98,11 +99,13 @@ export function AppsView({
   const handleConfirmPlan = async () => {
     if (!activePlan || !activeTarget) return;
     setExecutingPlan(true);
+    setPlanProgress("Requesting Polkit authorization...");
     try {
       const report = await pkgExecutePlan(
         activeTarget.action,
         activeTarget.backend,
-        activeTarget.packageId
+        activeTarget.packageId,
+        activePlan?.plan_id
       );
       onTriggerToast(
         `Plan ${report.plan_id} executed: ${report.action_type} ${report.package_name || "orphans"} via the Polkit helper.`
@@ -114,6 +117,7 @@ export function AppsView({
       onTriggerToast(`Execution failed: ${msg}`);
     } finally {
       setExecutingPlan(false);
+      setPlanProgress(null);
     }
   };
 
@@ -551,11 +555,22 @@ export function AppsView({
               </div>
             </div>
 
+            {planProgress && (
+              <div
+                className="p-3 rounded-md bg-surface-2 border border-primary/40 text-xs text-fg"
+                role="status"
+                aria-live="polite"
+              >
+                {planProgress}
+              </div>
+            )}
+
             <div className="p-3 rounded-md bg-surface-2 border border-border text-xs text-muted">
               Confirming hands this plan to the privileged helper
               (`in.zvirox.AgenticTuneupHelper`) over the system D-Bus. Polkit will
               ask you to authorize it before anything changes, and the action is
-              written to the audit trail.
+              written to the audit trail. Tier 3 mutations take a filesystem
+              snapshot first.
             </div>
 
             <div className="flex justify-end gap-2 pt-1">

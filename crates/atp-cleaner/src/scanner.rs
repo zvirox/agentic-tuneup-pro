@@ -221,10 +221,12 @@ impl ParallelScanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rule::CleanerRule;
+    use std::fs;
 
     #[test]
-    fn test_parallel_scanner_with_temp_files() {
-        let temp_dir = std::env::temp_dir().join(format!("atp_scan_test_{}", std::process::id()));
+    fn test_scan_single_rule_matches_files() {
+        let temp_dir = std::env::temp_dir().join(format!("atp_scan_t{}", std::process::id()));
         let _ = fs::create_dir_all(&temp_dir);
 
         let file1 = temp_dir.join("temp_file_1.cache");
@@ -244,6 +246,7 @@ mod tests {
             requires_closed: vec![],
             risk_tier: 1,
             explanation: "Testing".into(),
+            keep_domains: vec![],
         };
 
         let summary = ParallelScanner::scan_rules(&[rule]);
@@ -275,6 +278,7 @@ mod tests {
             requires_closed: vec![sample_running.clone()],
             risk_tier: 2,
             explanation: "Testing".into(),
+            keep_domains: vec![],
         };
 
         let summary = ParallelScanner::scan_rules(&[rule]);
@@ -299,5 +303,32 @@ mod tests {
             elapsed
         );
         assert!(!summary.categories.is_empty());
+    }
+
+    #[test]
+    fn test_file_counts_do_not_double_count_across_rules() {
+        use crate::rule::RuleEngine;
+        let engine = RuleEngine::discover_and_load().expect("Discover must succeed");
+        let summary = ParallelScanner::scan_rules(engine.rules());
+
+        // The reclaimable figure the health score reasons over must be the
+        // union of matched files, never a sum that counts a file twice.
+        let unique: HashSet<PathBuf> = summary
+            .categories
+            .iter()
+            .flat_map(|c| c.rules.iter().flat_map(|r| r.matched_paths.iter().cloned()))
+            .collect();
+
+        let summed: usize = summary
+            .categories
+            .iter()
+            .flat_map(|c| c.rules.iter().map(|r| r.file_count))
+            .sum();
+
+        assert_eq!(
+            summed,
+            unique.len(),
+            "file counts double-count across rules; the health score would overstate junk"
+        );
     }
 }

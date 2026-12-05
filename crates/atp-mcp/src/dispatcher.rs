@@ -970,4 +970,66 @@ mod tests {
         assert_ne!(token, other_target);
         assert_ne!(token, other_backend);
     }
+
+    #[tokio::test]
+    async fn test_tier3_tools_refuse_execution_without_a_token() {
+        let dispatcher = McpDispatcher::new();
+
+        // A Tier 3 execution with no approval token must fail, and the failure
+        // must name the safety gate rather than reporting a success.
+        let resp = dispatcher
+            .dispatch(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(serde_json::json!(1)),
+                method: "tools/call".into(),
+                params: serde_json::json!({
+                    "name": "tuneup.execute_package_plan",
+                    "arguments": { "action": "remove", "backend": "apt", "packageId": "firefox" }
+                }),
+            })
+            .await;
+
+        let err = resp.error.expect("Tier 3 execution must not succeed");
+        assert!(
+            err.message.contains("approval token"),
+            "message: {}",
+            err.message
+        );
+        assert!(resp.result.is_none(), "no result may accompany a refusal");
+    }
+
+    #[tokio::test]
+    async fn test_purge_orphans_still_prepares_when_invoked_directly() {
+        let dispatcher = McpDispatcher::new();
+
+        // The prepare path stays available; only execution is gated.
+        let prepared = dispatcher
+            .tool_purge_orphans(&serde_json::json!({ "backend": "flatpak" }))
+            .await
+            .unwrap();
+        assert_eq!(prepared["status"], "prepared");
+        assert_eq!(prepared["riskTier"], 3);
+        assert!(prepared["planToken"].is_string());
+    }
+
+    #[tokio::test]
+    async fn test_advertised_tools_cover_the_tier3_executor() {
+        let tools = default_mcp_tools();
+        let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+
+        for required in [
+            "tuneup.execute_package_plan",
+            "tuneup.remove_packages",
+            "tuneup.purge_orphans",
+            "tuneup.kill_process",
+        ] {
+            assert!(names.contains(&required), "{required} must be advertised");
+        }
+
+        let executor = tools
+            .iter()
+            .find(|t| t.name == "tuneup.execute_package_plan")
+            .expect("executor advertised");
+        assert_eq!(executor.risk_tier, 3, "execution stays Tier 3");
+    }
 }

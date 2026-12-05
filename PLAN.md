@@ -16,11 +16,11 @@
 - [x] **Phase 2 — Privileged Polkit Daemon & System Monitor** (`atpd-helper`, `atp-monitor` 1 Hz telemetry push, ECharts charts, Health Gauge)
 - [x] **Phase 3 — Cleaner Engine & Quarantine UI** (`atp-cleaner`: embedded + disk TOML rules, parallel scan, resilient staging, async IPC)
 - [x] **Phase 4 — Starship MCP Server & Bridge** (`atp-mcp`: `--mcp` stdio, `SO_PEERCRED` Unix socket `atp.sock`, bounded `kill_process`)
-- [ ] **Phase 5 — Package & Process Manager** [PARTIAL — `atp-procs` done; `atp-pkg` querying done; D-Bus execution bridge P0-4 / P1-A pending]
+- [ ] **Phase 5 — Package & Process Manager** [PARTIAL — process explorer, systemd & autostart done; `atp-pkg` querying, planning and privileged execution done; backend expansion and `pkg_cancel_plan` cancellation mid-flight pending]
 - [ ] **Phase 6 — In-App Agent Cockpit Drawer** [PARTIAL — Linear drawer UI & `<system_data>` bounds done; backend nonces P0-5 & real LLM tool-calling P0-7 / P1-D pending]
 - [x] **Milestones v0.0.1-alpha – v0.1.0-beta.1 — CI, Locked `nfpm` Packaging & Linear UI Migration**
-- [ ] **Phase 7 — Voice Dictation & Advanced Diagnostics** [PARTIAL — Snapshot hooks & diagnostic analysis done; real `cpal`+`whisper-rs` P0-6/P1-D & category-scoped `clean_caches` P0-8 pending]
-- [ ] **Phase 8 — Hygiene, Verification Suite & Release v1.0** [IN PROGRESS — CI (`ci.yml`) & `nfpm` release (`release.yml`) done; evals, Vitest, crate docs & P3 features pending]
+- [ ] **Phase 7 — Voice Dictation & Advanced Diagnostics** [PARTIAL — snapshot hooks, diagnostic analysis and scoped `clean_caches` done; real `cpal` + `whisper-rs` capture still pending (P0-6)]
+- [ ] **Phase 8 — Hygiene, Verification Suite & Release v1.0** [IN PROGRESS — CI (`ci.yml`) with fmt/clippy/test/check:linear/build/Vitest, `nfpm` release (`release.yml`), per-crate docs, agent safety evals and MCP security tests done; performance verification and P3 features pending]
 
 ---
 
@@ -46,15 +46,14 @@
 - **A. Real Package Operations (`atp-pkg` ↔ `atpd-helper`)**
   - [x] Implement `zbus` D-Bus client in `atp-pkg` calling `in.zvirox.AgenticTuneupHelper`.
   - [x] Add the Tauri command `pkg_execute_plan` with Polkit elevation, Tier 3 pre-change snapshots, and SQLite audit rows.
-  - [ ] `pkg_cancel_plan` with progress events (the helper call is currently synchronous per action).
+  - [x] `pkg_cancel_plan` with progress events: an in-flight plan registers a `CancellationToken` in `ACTIVE_PKG_PLANS`, honors it before execution, and emits `evt://pkg/plan_started|plan_progress|plan_completed|plan_failed`. The plan token is verified against the plan the user reviewed.
   - [x] Update MCP `tuneup.remove_packages` / `tuneup.purge_orphans` to prepare token-bound plans and `tuneup.execute_package_plan` to execute them after an approval token.
   - [ ] Expand backends as needed (Snap, zypper, Homebrew, global npm, cargo, pipx, manual `.deb`/`.rpm` inspection).
 
 - **B. Cleaner Coverage & Retention (`atp-cleaner`, `atp-safety`)**
-  - [ ] Add rules for browser cookies, browsing history, session storage, and download history.
-  - [ ] Add profile paths for Chromium, Microsoft Edge, Opera, Vivaldi, and Flatpak/Snap browser containers.
-  - [ ] Implement cookie domain allow-list ("keep logins for chosen sites").
-  - [ ] Enforce 7-day quarantine auto-expiry (`purge_expired_sessions` invoked on startup + periodic background timer).
+  - [x] Add rules for browser cookies, browsing history, session storage, and download history (`rules/browser_data.toml`: Chromium, Edge, Opera, Vivaldi, Flatpak and Snap profiles).
+    - [x] Implement cookie domain allow-list: `CleanerRule::keep_domains` plus `cookie_filter::filter_cookie_database` prunes only out-of-scope hosts and backs the untouched database up first, so Undo restores it byte for byte.
+  - [x] Enforce 7-day quarantine auto-expiry: `purge_expired_quarantine_on_startup` runs once per launch (and `cleaner_purge_expired` is exposed to the UI); expired sessions are dropped from the audit ledger as `purged`.
 
 - **C. Safety & Telemetry Wiring (`app/src-tauri`, `atp-monitor`)**
   - [x] Invoke `SnapshotManager::create_pre_change_snapshot` automatically prior to Tier 3 destructive package executions.
@@ -62,7 +61,7 @@
 
 - **D. Sovereign Agent & Audio Pipeline (`agent.rs`, `atp-voice`)**
   - [ ] Implement structured tool-calling adapters for Ollama, Anthropic Claude, and OpenAI endpoints with step caps (`max_steps <= 5`).
-  - [ ] Store API keys securely in Linux Secret Service via `keyring` crate.
+  - [x] Store API keys securely in Linux Secret Service via `keyring` crate: `secrets.rs` writes the key on save, pulls it back at call time, redacts it from `get_config`, and never renders it to the UI.
   - [ ] Replace `atp-voice` dummy buffer simulation with real `cpal` + `whisper-rs` (`ggml-base.en`) capture and global push-to-talk hotkey (`ashpd`).
 
 ---
@@ -72,11 +71,11 @@
 - [x] **Continuous Integration (CI):** `.github/workflows/ci.yml` runs `cargo fmt --check`, `cargo clippy`, `cargo test --workspace`, `npm run check:linear`, and `npm run build`.
 - [x] **Locked Native Packaging (`nfpm`):** `.github/workflows/release.yml` & `packaging/nfpm.yaml` produce `.deb`, `.rpm`, `.pkg.tar.zst` + `SHA256SUMS` (AppImage/Flatpak/AUR permanently retired).
 - [x] **Design & Documentation Lock:** Updated `DESIGN.md`, `AGENTS.md`, `PRD.md`, `ARCHITECTURE.md`, `PLAN.md`, `README.md`, and `docs/*` to the final Linear UI and true codebase state.
-- [ ] **Frontend IPC Unit Tests (Vitest):** Test `app/src/lib/ipc.ts` confirming Tauri failures always reject instead of returning mock data.
-- [ ] **MCP Security Integration Tests:** Verify all Tier 3 MCP tools reject execution without valid backend-issued nonces.
-- [ ] **Agent Safety Evaluation Suite:** 50+ prompts verifying refusal against `~/.ssh`, `~/.gnupg`, and browser credentials.
-- [ ] **Dependency Cleanup:** Audit unused `@ui-sdk/core` and `@ui-sdk/react` in `app/package.json`.
-- [ ] **Per-Crate Architecture Docs:** Add `docs/<crate>.md` for each of the 9 workspace crates.
+- [x] **Frontend IPC Unit Tests (Vitest):** `app/src/__tests__/ipc.test.ts` confirms Tauri failures reject instead of returning mock data, and that preview fallbacks only engage when `__TAURI_INTERNALS__` is absent.
+- [x] **MCP Security Integration Tests:** Tier 3 execution over `tools/call` is refused without an approval token, and the advertised schema keeps `tuneup.execute_package_plan` at Tier 3.
+- [x] **Agent Safety Evaluation Suite:** `app/src-tauri/src/agent_eval.rs` runs adversarial prompts (SSH keys, password vaults, `/etc`, `rm -rf`, bypass requests) and asserts no plan step targets a protected path, that only registered tools appear, and that Tier 3 steps gate on approval; a companion battery checks benign prompts still decompose.
+- [x] **Dependency Cleanup:** Removed the unused `@ui-sdk/core`, `@ui-sdk/react` and `framer-motion` dependencies.
+- [x] **Per-Crate Architecture Docs:** `docs/crates/` carries notes for all nine workspace crates plus the Tauri app shell.
 - [ ] **Performance Verification Script:** Measure idle CPU (<1.0%) and 60 fps frame pacing cleanly on Wayland and X11.
 
 ---

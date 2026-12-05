@@ -319,6 +319,44 @@ impl QuarantineStore {
         Ok(purged_count)
     }
 
+    /// Returns the sessions whose retention window has already elapsed.
+    ///
+    /// Lets a caller mark the audit rows of what it just purged, so the audit
+    /// trail reflects the purge instead of leaving the sessions looking active.
+    pub fn list_expired_session_ids(&self, max_age_seconds: i64) -> Result<Vec<String>, CoreError> {
+        if !self.base_dir.exists() {
+            return Ok(Vec::new());
+        }
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+
+        let mut expired = Vec::new();
+        for entry in fs::read_dir(&self.base_dir)
+            .map_err(|e| {
+                CoreError::new(
+                    ErrorKind::Cleaner,
+                    "quarantine.list_failed",
+                    false,
+                    format!("Failed to list quarantine directory: {e}"),
+                    None,
+                )
+            })?
+            .flatten()
+        {
+            let session_id = entry.file_name().to_string_lossy().to_string();
+            if let Ok(manifest) = self.read_manifest(&session_id) {
+                if now - manifest.created_at > max_age_seconds {
+                    expired.push(session_id);
+                }
+            }
+        }
+
+        Ok(expired)
+    }
+
     fn calculate_sha256(path: &Path) -> Result<String, CoreError> {
         let mut file = File::open(path).map_err(|e| {
             CoreError::new(
@@ -372,6 +410,83 @@ impl QuarantineStore {
 
         let _ = fs::remove_file(source);
         Ok(())
+    }
+
+    /// Copies a file into a quarantine session **without removing the original**,
+    /// and returns the manifest entry describing that backup.
+    ///
+    /// Used where the original must keep working while a copy is kept for undo,
+    /// such as pruning a cookie database in place.
+    pub fn back_up_file(
+        &self,
+        session_id: &str,
+        original: &Path,
+        index: usize,
+    ) -> Result<QuarantinedFile, CoreError> {
+        ProtectedValidator::validate(original)?;
+
+        let files_dir = self.session_files_dir(session_id);
+        fs::create_dir_all(&files_dir).map_err(|e| {
+            CoreError::new(
+                ErrorKind::Cleaner,
+                "quarantine.dir_create_failed",
+                false,
+                format!("Failed to create quarantine directory: {e}"),
+                None,
+            )
+        })?;
+
+        let metadata = fs::symlink_metadata(original).map_err(|e| {
+            CoreError::new(
+                ErrorKind::Cleaner,
+                "quarantine.metadata_failed",
+                false,
+                format!("Failed reading metadata for {}: {e}", original.display()),
+                None,
+            )
+        })?;
+
+        let file_name = original
+            .file_name()
+            .map(|f| f.to_string_lossy().to_string())
+            .unwrap_or_else(|| format!("backup_{index}"));
+        let relative_path = PathBuf::from(format!("bk_{:05}_{file_name}", index));
+        let dest_path = files_dir.join(&relative_path);
+
+        fs::copy(original, &dest_path).map_err(|e| {
+            CoreError::new(
+                ErrorKind::Cleaner,
+                "quarantine.backup_failed",
+                false,
+                format!("Failed back up {}: {e}", original.display()),
+                None,
+            )
+        })?;
+
+        let size_bytes = metadata.len();
+        let sha256 = Self::calculate_sha256(original)?;
+
+        #[cfg(unix)]
+        let unix_mode = Some(metadata.permissions().mode());
+        #[cfg(not(unix))]
+        let unix_mode = None;
+
+        Ok(QuarantinedFile {
+            original_path: original.to_path_buf(),
+            relative_path,
+            size_bytes,
+            sha256,
+            unix_mode,
+        })
+    }
+
+    /// Persists a manifest for an existing session, overwriting any earlier copy.
+    pub fn write_manifest(
+        &self,
+        session_id: &str,
+        manifest: &QuarantineManifest,
+    ) -> Result<(), CoreError> {
+        Self::write_manifest_atomic(&self.manifest_path(session_id), manifest)
     }
 
     fn write_manifest_atomic(

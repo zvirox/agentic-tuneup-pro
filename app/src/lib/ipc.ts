@@ -449,14 +449,20 @@ export interface ExecutionReport {
 export async function pkgExecutePlan(
   actionType: string,
   backendId: string,
-  packageId: string
+  packageId: string,
+  planToken?: string
 ): Promise<ExecutionReport> {
   // No mock fallback: a fabricated success would lie about a real mutation.
   return safeInvoke<ExecutionReport>("pkg_execute_plan", {
     actionType,
     backendId,
     packageId,
+    planToken: planToken ?? null,
   });
+}
+
+export async function pkgCancelPlan(planId: string): Promise<boolean> {
+  return safeInvoke<boolean>("pkg_cancel_plan", { planId });
 }
 
 // ================= Process & Services IPC =================
@@ -686,6 +692,16 @@ export async function agentGetConfig(): Promise<AgentConfig> {
 
 export async function agentUpdateConfig(config: AgentConfig): Promise<void> {
   return safeInvoke<void>("agent_update_config", { config });
+}
+
+/** True when an API key for this provider is in the Secret Service. */
+export async function agentHasApiKey(provider: string): Promise<boolean> {
+  return safeInvoke<boolean>("agent_has_api_key", { provider });
+}
+
+/** Removes a stored API key from the Secret Service. */
+export async function agentClearApiKey(provider: string): Promise<void> {
+  return safeInvoke<void>("agent_clear_api_key", { provider });
 }
 
 // ================= Diagnostics, Snapshot & Voice Preview IPC =================

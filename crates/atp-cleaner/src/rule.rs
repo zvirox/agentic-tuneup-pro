@@ -15,6 +15,21 @@ pub struct CleanerRule {
     pub requires_closed: Vec<String>,
     pub risk_tier: u8,
     pub explanation: String,
+    /// Host suffixes whose cookies survive this rule.
+    ///
+    /// A cookie rule with a keep-list is filtered in place instead of moved
+    /// whole, so the sites you stay signed in to stay signed in while the rest
+    /// are cleared. The untouched database is still backed up to quarantine.
+    #[serde(default)]
+    pub keep_domains: Vec<String>,
+}
+
+impl CleanerRule {
+    /// True when this rule preserves the cookies of the listed domains.
+    #[must_use]
+    pub fn preserves_cookies(&self) -> bool {
+        !self.keep_domains.is_empty()
+    }
 }
 
 impl CleanerRule {
@@ -44,6 +59,7 @@ pub struct RuleFile {
 
 const EMBEDDED_RULES: &[&str] = &[
     include_str!("../../../rules/app_caches.toml"),
+    include_str!("../../../rules/browser_data.toml"),
     include_str!("../../../rules/browsers.toml"),
     include_str!("../../../rules/dev_artifacts.toml"),
     include_str!("../../../rules/package_caches.toml"),

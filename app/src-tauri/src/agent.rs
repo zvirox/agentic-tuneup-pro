@@ -121,6 +121,15 @@ pub struct AgentEngine {
     dispatcher: Arc<McpDispatcher>,
 }
 
+/// Maps a provider to its Secret Service key id, matching `secrets.rs`.
+fn provider_key_id(provider: LlmProviderKind) -> &'static str {
+    match provider {
+        LlmProviderKind::SovereignOffline | LlmProviderKind::Ollama => "ollama",
+        LlmProviderKind::Claude => "claude",
+        LlmProviderKind::OpenAi => "openai",
+    }
+}
+
 /// Strips an optional markdown fence around an LLM JSON reply.
 fn strip_markdown_fence(raw: &str) -> &str {
     let trimmed = raw.trim();
@@ -281,10 +290,28 @@ impl AgentEngine {
     }
 
     pub async fn get_config(&self) -> AgentConfig {
-        self.config.read().await.clone()
+        let mut cfg = self.config.read().await.clone();
+        // Never hand the secret back to the frontend; only say whether one exists.
+        cfg.api_key = None;
+        cfg
     }
 
+    /// Saves the provider settings and stores any API key in the Secret Service.
+    ///
+    /// The key is written to the OS keyring rather than kept in the config or
+    /// the SQLite store, so it survives restarts without ever being persisted
+    /// in plaintext by this app.
     pub async fn update_config(&self, new_config: AgentConfig) {
+        if let Some(key) = new_config.api_key.as_ref().filter(|k| !k.trim().is_empty()) {
+            let provider = provider_key_id(new_config.provider);
+            if let Err(e) = crate::secrets::store_api_key(provider, key) {
+                eprintln!(
+                    "[ATP] Could not store the {provider} API key in the Secret Service: {}",
+                    e.user_message
+                );
+            }
+        }
+
         let mut cfg = self.config.write().await;
         *cfg = new_config;
     }
@@ -457,6 +484,11 @@ impl AgentEngine {
             )
         };
 
+        // Pull the credential from the OS keyring at call time, so it never has
+        // to travel through the frontend to reach the provider.
+        let api_key = crate::secrets::read_api_key("ollama")
+            .map_err(|e| CoreError::new(e.kind, e.code, e.retryable, e.user_message, e.details))?;
+
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(5))
             .build()
@@ -487,20 +519,20 @@ impl AgentEngine {
         });
 
         let url = format!("{}/api/generate", endpoint.trim_end_matches('/'));
-        let res = client
-            .post(&url)
-            .json(&req_body)
-            .send()
-            .await
-            .map_err(|e| {
-                CoreError::new(
-                    ErrorKind::Ipc,
-                    "agent.ollama_unreachable",
-                    true,
-                    format!("Ollama unreachable: {e}"),
-                    None,
-                )
-            })?;
+        let mut request = client.post(&url);
+        if let Some(key) = api_key {
+            request = request.bearer_auth(key);
+        }
+
+        let res = request.json(&req_body).send().await.map_err(|e| {
+            CoreError::new(
+                ErrorKind::Ipc,
+                "agent.ollama_unreachable",
+                true,
+                format!("Ollama unreachable: {e}"),
+                None,
+            )
+        })?;
 
         if !res.status().is_success() {
             return Err(CoreError::new(

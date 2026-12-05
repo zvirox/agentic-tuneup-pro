@@ -20,6 +20,8 @@ import {
   agentApproveStep,
   agentGetActivePlan,
   agentGetConfig,
+  agentClearApiKey,
+  agentHasApiKey,
   agentIssueApprovalNonce,
   agentRejectStep,
   agentSendPrompt,
@@ -54,6 +56,8 @@ export function AgentDrawer({
   const [planning, setPlanning] = useState(false);
   const [executing, setExecuting] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [apiKeyDraft, setApiKeyDraft] = useState("");
+  const [hasStoredKey, setHasStoredKey] = useState(false);
   const [config, setConfig] = useState<AgentConfig>({
     provider: "sovereign_offline",
     endpoint: "http://localhost:11434",
@@ -70,6 +74,9 @@ export function AgentDrawer({
     if (isOpen) {
       agentGetConfig().then(setConfig).catch(() => {});
       agentGetActivePlan().then(setActivePlan).catch(() => {});
+      agentHasApiKey("ollama")
+        .then(setHasStoredKey)
+        .catch(() => setHasStoredKey(false));
       setTimeout(() => inputRef.current?.focus(), 150);
     } else if (isListening) {
       voiceStopCapture().catch(() => {});
@@ -213,6 +220,32 @@ export function AgentDrawer({
     }
   };
 
+  const handleSaveApiKey = async () => {
+    const key = apiKeyDraft.trim();
+    if (!key) return;
+    try {
+      await agentUpdateConfig({ ...config, apiKey: key });
+      setHasStoredKey(true);
+      setApiKeyDraft("");
+      onTriggerToast("API key stored in the Secret Service");
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      onTriggerToast(`Could not store the key: ${msg}`);
+    }
+  };
+
+  const handleClearApiKey = async () => {
+    try {
+      await agentClearApiKey("ollama");
+      setHasStoredKey(false);
+      setApiKeyDraft("");
+      onTriggerToast("Stored API key removed");
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      onTriggerToast(`Could not remove the key: ${msg}`);
+    }
+  };
+
   const handleAbort = async () => {
     await agentAbort();
     setActivePlan(null);
@@ -276,7 +309,9 @@ export function AgentDrawer({
         <div className="p-4 border-b border-border bg-surface-2 space-y-3 text-xs">
           <div className="font-semibold text-fg flex items-center justify-between">
             <span>LLM Provider Configuration</span>
-            <span className="text-[11px] text-muted font-mono">Local Config</span>
+            <span className="text-[11px] text-muted font-mono">
+              Keys in Secret Service
+            </span>
           </div>
 
           <div className="space-y-1.5">
@@ -309,6 +344,49 @@ export function AgentDrawer({
               </button>
             </div>
           </div>
+
+          {config.provider !== "sovereign_offline" && (
+            <div className="space-y-1.5 pt-1">
+              <label htmlFor="agent-api-key" className="text-xs text-muted block">
+                API key
+              </label>
+              <div className="flex gap-2">
+                <input
+                  id="agent-api-key"
+                  type="password"
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={apiKeyDraft}
+                  onChange={(e) => setApiKeyDraft(e.target.value)}
+                  placeholder={
+                    hasStoredKey ? "Key stored — enter a new one to replace" : "sk-..."
+                  }
+                  className="flex-1 px-2.5 py-1.5 rounded-md bg-surface border border-border text-xs text-fg outline-none focus:border-primary transition-colors duration-150"
+                />
+                <LinearButton
+                  variant="primary"
+                  size="sm"
+                  disabled={!apiKeyDraft.trim()}
+                  onClick={handleSaveApiKey}
+                >
+                  {hasStoredKey ? "Replace" : "Store"}
+                </LinearButton>
+                {hasStoredKey && (
+                  <LinearButton
+                    variant="secondary"
+                    size="sm"
+                    onClick={handleClearApiKey}
+                  >
+                    Clear
+                  </LinearButton>
+                )}
+              </div>
+              <p className="text-[11px] text-faint leading-relaxed">
+                Stored in the Linux Secret Service (GNOME Keyring or KDE Wallet), not in
+                this app's files. It is never shown back to you once stored.
+              </p>
+            </div>
+          )}
         </div>
       )}
 
