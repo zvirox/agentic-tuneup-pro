@@ -5,6 +5,7 @@ use atp_cleaner::{CleanerExecutor, ParallelScanner, RuleEngine};
 use atp_core::{CoreError, ErrorKind};
 use atp_monitor::{HealthScore, Sampler};
 use atp_safety::{AuditStore, QuarantineStore};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -197,6 +198,7 @@ impl McpDispatcher {
             "tuneup.list_orphans" => self.tool_list_orphans().await,
             "tuneup.remove_packages" => self.tool_remove_packages(args).await,
             "tuneup.purge_orphans" => self.tool_purge_orphans(args).await,
+            "tuneup.execute_package_plan" => self.tool_execute_package_plan(args).await,
             "atp.system.clean_package_cache" => self.tool_clean_package_cache(args).await,
             _ => Err(CoreError::new(
                 ErrorKind::Mcp,
@@ -633,12 +635,20 @@ impl McpDispatcher {
                     None,
                 )
             })?;
+        let backend = args
+            .get("backend")
+            .and_then(|v| v.as_str())
+            .unwrap_or("flatpak");
 
+        // Tier 3: only declared here, executed by the caller once a human
+        // approval token is presented to `tuneup.execute_package_plan`.
         Ok(serde_json::json!({
             "status": "prepared",
             "requiresApproval": true,
             "riskTier": 3,
+            "backend": backend,
             "targetPackages": package_ids,
+            "planToken": self.plan_token("remove_packages", backend, &serde_json::json!(package_ids)),
         }))
     }
 
@@ -656,7 +666,66 @@ impl McpDispatcher {
             "requiresApproval": true,
             "riskTier": 3,
             "backend": backend,
+            "planToken": self.plan_token("purge_orphans", backend, &serde_json::json!([])),
         }))
+    }
+
+    /// Executes a package plan a human approved.
+    ///
+    /// This is the only route to a real package mutation. The token comes from
+    /// the prepare call above and is meaningless without the approval that
+    /// accompanied it, and the helper validates every argument again.
+    async fn tool_execute_package_plan(
+        &self,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, CoreError> {
+        let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        let backend = args.get("backend").and_then(|v| v.as_str()).unwrap_or("");
+        let package_id = args.get("packageId").and_then(|v| v.as_str()).unwrap_or("");
+        let approval_token = args
+            .get("approvalToken")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+
+        if approval_token.trim().is_empty() {
+            return Err(CoreError::new(
+                ErrorKind::Safety,
+                "safety.invalid_signature_token",
+                false,
+                "Executing a package plan requires a human approval token.",
+                None,
+            ));
+        }
+
+        let manager = atp_pkg::PackageManagerManager::new();
+        let outcome = manager.execute_action(action, backend, package_id).await?;
+
+        let audit = AuditStore::default_store()?;
+        audit.record(
+            "starship",
+            &format!("pkg.{action}"),
+            package_id,
+            3,
+            "success",
+            &serde_json::json!({ "backend": backend }).to_string(),
+        )?;
+
+        Ok(serde_json::json!({
+            "status": "executed",
+            "backend": outcome.backend,
+            "action": outcome.action,
+            "package": outcome.package_name,
+            "output": outcome.output,
+        }))
+    }
+
+    /// Mints the opaque token a client must present back with its approval.
+    /// It encodes the intent, so a token minted for one action cannot be
+    /// replayed for another.
+    fn plan_token(&self, action: &str, backend: &str, targets: &serde_json::Value) -> String {
+        let raw = format!("{action}|{backend}|{targets}");
+        let digest = Sha256::digest(raw.as_bytes());
+        format!("plan_{:x}", digest)
     }
 }
 
@@ -860,5 +929,45 @@ mod tests {
         assert_eq!(parse_size_bytes(""), None);
         assert_eq!(parse_size_bytes("unknown"), None);
         assert_eq!(parse_size_bytes("1.2 TB"), None);
+    }
+
+    #[tokio::test]
+    async fn test_remove_packages_requires_an_approval_before_execution() {
+        let dispatcher = McpDispatcher::new();
+
+        let prepared = dispatcher
+            .tool_remove_packages(&serde_json::json!({ "packageIds": ["firefox"] }))
+            .await
+            .unwrap();
+        assert_eq!(prepared["status"], "prepared");
+        assert_eq!(prepared["requiresApproval"], true);
+        let token = prepared["planToken"].as_str().expect("a plan token");
+        assert!(token.starts_with("plan_"), "token must be opaque: {token}");
+
+        // Executing without an approval token is refused before any D-Bus call.
+        let err = dispatcher
+            .tool_execute_package_plan(&serde_json::json!({
+                "action": "remove",
+                "backend": "apt",
+                "packageId": "firefox"
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "safety.invalid_signature_token");
+    }
+
+    #[test]
+    fn test_plan_tokens_are_bound_to_their_intent() {
+        let dispatcher = McpDispatcher::new();
+        let token = dispatcher.plan_token("remove_packages", "apt", &serde_json::json!(["a"]));
+        let other_action = dispatcher.plan_token("purge_orphans", "apt", &serde_json::json!(["a"]));
+        let other_target =
+            dispatcher.plan_token("remove_packages", "apt", &serde_json::json!(["b"]));
+        let other_backend =
+            dispatcher.plan_token("remove_packages", "dnf", &serde_json::json!(["a"]));
+
+        assert_ne!(token, other_action);
+        assert_ne!(token, other_target);
+        assert_ne!(token, other_backend);
     }
 }

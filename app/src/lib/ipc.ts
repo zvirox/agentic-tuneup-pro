@@ -437,6 +437,28 @@ export async function pkgPrepareAction(
   );
 }
 
+/** Result of executing a package plan through the Polkit helper. */
+export interface ExecutionReport {
+  plan_id: string;
+  action_type: string;
+  backend: string;
+  package_name: string;
+  output: string;
+}
+
+export async function pkgExecutePlan(
+  actionType: string,
+  backendId: string,
+  packageId: string
+): Promise<ExecutionReport> {
+  // No mock fallback: a fabricated success would lie about a real mutation.
+  return safeInvoke<ExecutionReport>("pkg_execute_plan", {
+    actionType,
+    backendId,
+    packageId,
+  });
+}
+
 // ================= Process & Services IPC =================
 
 export async function procList(sortBy = "cpu"): Promise<ProcessEntry[]> {
@@ -622,15 +644,22 @@ export async function agentGetActivePlan(): Promise<TaskPlan | null> {
   return safeInvoke<TaskPlan | null>("agent_get_active_plan", undefined, null);
 }
 
+export async function agentIssueApprovalNonce(
+  planId: string,
+  stepIndex: number
+): Promise<string> {
+  return safeInvoke<string>("agent_issue_approval_nonce", { planId, stepIndex });
+}
+
 export async function agentApproveStep(
   planId: string,
   stepIndex: number,
-  signatureToken: string
+  approvalNonce: string
 ): Promise<unknown> {
   return safeInvoke<unknown>("agent_approve_step", {
     planId,
     stepIndex,
-    signatureToken,
+    approvalNonce,
   });
 }
 

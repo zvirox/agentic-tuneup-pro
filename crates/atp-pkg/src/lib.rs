@@ -4,6 +4,7 @@ pub mod detector;
 pub mod flatpak;
 pub mod manager;
 pub mod native;
+pub mod privileged;
 
 pub use appimage::AppImageBackend;
 pub use backend::{PackageBackend, PackageInfo, PackagePlan, PackageUpdate};
@@ -11,3 +12,4 @@ pub use detector::{DistroFamily, HostSystemProfile};
 pub use flatpak::FlatpakBackend;
 pub use manager::PackageManagerManager;
 pub use native::NativeBackend;
+pub use privileged::{PackageOpOutcome, PrivilegedHelper};

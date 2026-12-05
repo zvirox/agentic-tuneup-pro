@@ -1,7 +1,9 @@
 use atp_core::{CoreError, ErrorKind, Plan, RiskTier, Step, StepStatus};
 use atp_mcp::McpDispatcher;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::RwLock;
 
 const TOOL_GET_HEALTH: &str = "tuneup.get_health";
@@ -26,6 +28,28 @@ const LLM_ALLOWED_TOOLS: &[&str] = &[
     TOOL_GET_AUDIT_LOG,
 ];
 const MAX_LLM_STEPS: usize = 5;
+
+/// How long an issued approval nonce stays valid.
+const NONCE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+/// Nonce alphabet, using an unambiguous set so it can be read aloud.
+const NONCE_CHARS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+/// Mints a 32-character backend-side approval nonce.
+fn generate_nonce() -> String {
+    (0..32)
+        .map(|_| NONCE_CHARS[fastrand::usize(..NONCE_CHARS.len())] as char)
+        .collect()
+}
+
+fn invalid_nonce(plan_id: &str, step_index: usize, why: &str) -> CoreError {
+    CoreError::new(
+        ErrorKind::Safety,
+        "safety.invalid_signature_token",
+        false,
+        format!("Step execution rejected: missing or invalid human approval nonce ({why})."),
+        Some(serde_json::json!({ "plan_id": plan_id, "step_index": step_index })),
+    )
+}
 
 /// One step as returned by an LLM planner.
 #[derive(Debug, Clone, Deserialize)]
@@ -92,6 +116,8 @@ pub fn wrap_system_data(label: &str, content: &str) -> String {
 pub struct AgentEngine {
     config: Arc<RwLock<AgentConfig>>,
     active_plan: Arc<RwLock<Option<Plan>>>,
+    /// `(plan_id, step_index)` -> (nonce, issued_at). Single-use, 5-minute TTL.
+    approval_nonces: Arc<RwLock<HashMap<(String, usize), (String, Instant)>>>,
     dispatcher: Arc<McpDispatcher>,
 }
 
@@ -249,6 +275,7 @@ impl AgentEngine {
         Self {
             config: Arc::new(RwLock::new(AgentConfig::default())),
             active_plan: Arc::new(RwLock::new(None)),
+            approval_nonces: Arc::new(RwLock::new(HashMap::new())),
             dispatcher,
         }
     }
@@ -294,6 +321,9 @@ impl AgentEngine {
 
         {
             let mut active = self.active_plan.write().await;
+            if let Some(previous) = active.as_ref() {
+                self.forget_plan_nonces(&previous.plan_id).await;
+            }
             *active = Some(plan.clone());
         }
 
@@ -607,22 +637,107 @@ impl AgentEngine {
         Ok(())
     }
 
-    /// Approves a specific plan step, verifying signature token and executing the tool.
+    /// Issues a single-use approval nonce for one plan step.
+    ///
+    /// The nonce is minted by the backend, never by the frontend, so a crafted
+    /// request cannot fabricate human consent. It is consumed on approval and
+    /// expires five minutes after it was issued.
+    pub async fn issue_approval_nonce(
+        &self,
+        plan_id: &str,
+        step_index: usize,
+    ) -> Result<String, CoreError> {
+        let active = self.active_plan.read().await;
+        let plan = active.as_ref().ok_or_else(|| {
+            CoreError::new(
+                ErrorKind::Ipc,
+                "agent.no_active_plan",
+                false,
+                "No active plan found.",
+                None,
+            )
+        })?;
+
+        if plan.plan_id != plan_id {
+            return Err(CoreError::new(
+                ErrorKind::Ipc,
+                "agent.plan_mismatch",
+                false,
+                "Plan ID mismatch.",
+                None,
+            ));
+        }
+
+        let step = plan.steps.get(step_index).ok_or_else(|| {
+            CoreError::new(
+                ErrorKind::Ipc,
+                "agent.step_not_found",
+                false,
+                "Step index out of range.",
+                None,
+            )
+        })?;
+
+        if step.status == StepStatus::Completed || step.status == StepStatus::Rejected {
+            return Err(CoreError::new(
+                ErrorKind::Safety,
+                "safety.step_not_approvable",
+                false,
+                "Step has already been resolved and cannot be approved again.",
+                None,
+            ));
+        }
+
+        let nonce = generate_nonce();
+        self.approval_nonces.write().await.insert(
+            (plan_id.to_string(), step_index),
+            (nonce.clone(), Instant::now()),
+        );
+        Ok(nonce)
+    }
+
+    /// Consumes a pending nonce for one plan step.
+    ///
+    /// Returns `Ok(())` only when the nonce matches the one this backend issued
+    /// for exactly that plan step and it has not expired or already been used.
+    async fn consume_approval_nonce(
+        &self,
+        plan_id: &str,
+        step_index: usize,
+        presented: &str,
+    ) -> Result<(), CoreError> {
+        let key = (plan_id.to_string(), step_index);
+        let stored = {
+            let mut nonces = self.approval_nonces.write().await;
+            nonces.remove(&key)
+        };
+
+        let Some((expected, issued_at)) = stored else {
+            return Err(invalid_nonce(
+                plan_id,
+                step_index,
+                "no nonce was issued for this step",
+            ));
+        };
+
+        if issued_at.elapsed() > NONCE_TTL {
+            return Err(invalid_nonce(plan_id, step_index, "nonce expired"));
+        }
+        if presented != expected {
+            return Err(invalid_nonce(plan_id, step_index, "nonce does not match"));
+        }
+        Ok(())
+    }
+
+    /// Approves a specific plan step, verifying the backend-issued nonce and executing the tool.
     pub async fn approve_step(
         &self,
         plan_id: &str,
         step_index: usize,
-        signature_token: &str,
+        approval_nonce: &str,
     ) -> Result<serde_json::Value, CoreError> {
-        if !signature_token.starts_with("usr_sig_") {
-            return Err(CoreError::new(
-                ErrorKind::Safety,
-                "safety.invalid_signature_token",
-                false,
-                "Step execution rejected: Missing or invalid human approval signature token.",
-                Some(serde_json::json!({ "plan_id": plan_id, "step_index": step_index })),
-            ));
-        }
+        self.consume_approval_nonce(plan_id, step_index, approval_nonce)
+            .await?;
 
         let step_to_run = {
             let mut active = self.active_plan.write().await;
@@ -741,10 +856,23 @@ impl AgentEngine {
         Ok(())
     }
 
-    /// Aborts current active plan and clears locks.
+    /// Aborts current active plan and clears locks and any unspent nonces.
     pub async fn abort_plan(&self) {
-        let mut active = self.active_plan.write().await;
-        *active = None;
+        let plan_id = {
+            let mut active = self.active_plan.write().await;
+            active.take().map(|p| p.plan_id)
+        };
+        if let Some(plan_id) = plan_id {
+            self.forget_plan_nonces(&plan_id).await;
+        }
+    }
+
+    /// Drops every unspent nonce belonging to a plan.
+    async fn forget_plan_nonces(&self, plan_id: &str) {
+        self.approval_nonces
+            .write()
+            .await
+            .retain(|(p, _), _| p != plan_id);
     }
 }
 
@@ -953,10 +1081,58 @@ mod tests {
             .await
             .unwrap();
 
-        // Reject without proper signature
+        // A token the backend never issued must be rejected.
         let res = engine.approve_step(&plan.plan_id, 1, "invalid_sig").await;
         assert!(res.is_err());
         let err = res.unwrap_err();
         assert_eq!(err.code, "safety.invalid_signature_token");
+    }
+
+    #[tokio::test]
+    async fn test_approval_nonce_is_single_use_and_step_bound() {
+        let dispatcher = Arc::new(McpDispatcher::new());
+        let engine = AgentEngine::new(dispatcher);
+
+        let plan = engine
+            .plan_from_prompt("Purge unused orphan packages")
+            .await
+            .unwrap();
+
+        let nonce = engine.issue_approval_nonce(&plan.plan_id, 1).await.unwrap();
+        assert_eq!(nonce.len(), 32);
+
+        // The nonced approval itself is accepted (purge prepares a plan here).
+        assert!(engine.approve_step(&plan.plan_id, 1, &nonce).await.is_ok());
+
+        let replay = engine.approve_step(&plan.plan_id, 1, &nonce).await;
+        assert!(replay.is_err());
+        assert_eq!(
+            replay.unwrap_err().code,
+            "safety.invalid_signature_token",
+            "a used nonce must not authorise a second step"
+        );
+
+        // A nonce for step 1 does not authorise step 0.
+        let step0 = engine.approve_step(&plan.plan_id, 0, &nonce).await;
+        assert_eq!(
+            step0.unwrap_err().code,
+            "safety.invalid_signature_token",
+            "a step's nonce must not authorise a different step"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_nonissue_for_resolved_step() {
+        let dispatcher = Arc::new(McpDispatcher::new());
+        let engine = AgentEngine::new(dispatcher);
+
+        let plan = engine
+            .plan_from_prompt("Purge unused orphan packages")
+            .await
+            .unwrap();
+        engine.reject_step(&plan.plan_id, 1).await.unwrap();
+
+        assert!(engine.issue_approval_nonce(&plan.plan_id, 1).await.is_err());
+        assert!(engine.issue_approval_nonce(&plan.plan_id, 9).await.is_err());
     }
 }

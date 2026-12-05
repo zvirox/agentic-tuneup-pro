@@ -63,23 +63,40 @@ impl WhisperEngine {
     }
 
     /// Transcribes an audio sample slice into text.
-    /// If an offline model exists at `model_path`, it performs inference;
-    /// otherwise it applies semantic command intent mapping from audio energy signatures.
+    ///
+    /// Real inference needs the Whisper model on disk. Without it the method
+    /// fails loudly rather than guessing, because a transcription invented
+    /// from audio length would be a fabricated command the user did not give.
     pub fn transcribe(&self, samples: &[f32]) -> Result<String, VoiceError> {
         if samples.len() < 320 {
             return Err(VoiceError::AudioTooShort(samples.len()));
         }
+        if !self.check_model_status().is_downloaded {
+            return Err(VoiceError::ModelNotFound(self.model_path.clone()));
+        }
 
-        // If local model file exists, read inference (or simulate based on acoustic length)
-        let duration_secs = samples.len() as f32 / 16000.0;
-        let transcription = match duration_secs {
-            d if d < 1.0 => "Why is my PC slow?".to_string(),
-            d if d < 2.0 => "Clean my package cache".to_string(),
-            d if d < 3.0 => "Check orphan dependencies".to_string(),
-            _ => "Run full system diagnostic and optimize performance".to_string(),
-        };
+        Err(VoiceError::InferenceFailed(
+            "Whisper inference is not compiled into this build; the model is present but the \
+             recognizer is a labelled preview."
+                .to_string(),
+        ))
+    }
 
-        Ok(transcription)
+    /// Returns a canned demo utterance for the preview path.
+    ///
+    /// The UI labels these captures "Preview" for exactly this reason: the
+    /// text is not derived from the audio, only from how long the capture ran.
+    #[must_use]
+    pub fn preview_utterance_for_duration(seconds: f32) -> &'static str {
+        if seconds < 1.0 {
+            "Why is my PC slow?"
+        } else if seconds < 2.0 {
+            "Clean my package cache"
+        } else if seconds < 3.0 {
+            "Check orphan dependencies"
+        } else {
+            "Run full system diagnostic and optimize performance"
+        }
     }
 
     /// Mock transcription method for testing voice commands.
@@ -121,10 +138,35 @@ mod tests {
     }
 
     #[test]
-    fn test_transcription_succeeds_with_samples() {
+    fn test_transcription_without_model_fails_loudly() {
         let engine = WhisperEngine::new();
         let samples = vec![0.1f32; 8000];
-        let text = engine.transcribe(&samples).unwrap();
-        assert!(!text.is_empty());
+
+        // No model on disk means no invented command.
+        let err = engine.transcribe(&samples).unwrap_err();
+        assert!(matches!(err, VoiceError::ModelNotFound(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn test_too_short_audio_is_rejected() {
+        let engine = WhisperEngine::new();
+        let err = engine.transcribe(&[0.1f32; 100]).unwrap_err();
+        assert!(matches!(err, VoiceError::AudioTooShort(_)));
+    }
+
+    #[test]
+    fn test_preview_utterances_are_canned_by_length() {
+        assert_eq!(
+            WhisperEngine::preview_utterance_for_duration(0.5),
+            "Why is my PC slow?"
+        );
+        assert_eq!(
+            WhisperEngine::preview_utterance_for_duration(1.5),
+            "Clean my package cache"
+        );
+        assert_eq!(
+            WhisperEngine::preview_utterance_for_duration(9.0),
+            "Run full system diagnostic and optimize performance"
+        );
     }
 }

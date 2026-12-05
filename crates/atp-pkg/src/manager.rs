@@ -2,6 +2,7 @@ use crate::appimage::AppImageBackend;
 use crate::backend::{PackageBackend, PackageInfo, PackagePlan, PackageUpdate};
 use crate::flatpak::FlatpakBackend;
 use crate::native::NativeBackend;
+use crate::privileged::{PackageOpOutcome, PrivilegedHelper};
 use atp_core::{CoreError, ErrorKind};
 
 pub struct PackageManagerManager {
@@ -120,6 +121,43 @@ impl PackageManagerManager {
                 None,
             )),
         }
+    }
+
+    /// Executes a prepared package action through the privileged D-Bus helper.
+    ///
+    /// The action is re-validated here, so a caller that fabricated a plan the
+    /// helper would reject never reaches the Polkit prompt in the first place.
+    /// Returns the helper's output for the caller's audit trail.
+    pub async fn execute_action(
+        &self,
+        action_type: &str,
+        backend_id: &str,
+        package_id: &str,
+    ) -> Result<PackageOpOutcome, CoreError> {
+        // The same action surface the helper accepts, minus `info`.
+        const EXECUTABLE: [&str; 5] = ["install", "remove", "update", "clean", "autoremove"];
+        if !EXECUTABLE.contains(&action_type) {
+            return Err(CoreError::new(
+                ErrorKind::Pkg,
+                "pkg.invalid_action",
+                false,
+                format!("Action '{action_type}' cannot be executed"),
+                Some(serde_json::json!({ "action": action_type })),
+            ));
+        }
+
+        let helper_action = match action_type {
+            "purge_orphans" | "autoremove" => "autoremove",
+            other => other,
+        };
+
+        // The helper targets one package, except for whole-backend actions.
+        let target = match action_type {
+            "clean" | "autoremove" | "purge_orphans" | "update" => "",
+            _ => package_id,
+        };
+
+        PrivilegedHelper::manage_package(helper_action, backend_id, target).await
     }
 }
 

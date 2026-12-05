@@ -14,6 +14,7 @@ import {
 import {
   pkgAuditOrphans,
   pkgCheckUpdates,
+  pkgExecutePlan,
   pkgListInstalled,
   pkgPrepareAction,
 } from "../lib/ipc";
@@ -43,6 +44,12 @@ export function AppsView({
   const [orphans, setOrphans] = useState<PackageInfo[]>([]);
 
   const [activePlan, setActivePlan] = useState<PackagePlan | null>(null);
+  const [activeTarget, setActiveTarget] = useState<{
+    action: string;
+    backend: string;
+    packageId: string;
+  } | null>(null);
+  const [executingPlan, setExecutingPlan] = useState(false);
 
   const loadData = async () => {
     setLoading(true);
@@ -70,6 +77,7 @@ export function AppsView({
     try {
       const plan = await pkgPrepareAction("remove", pkg.backend, pkg.id);
       setActivePlan(plan);
+      setActiveTarget({ action: "remove", backend: pkg.backend, packageId: pkg.id });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       onTriggerToast(`Failed preparing package removal: ${msg}`);
@@ -80,18 +88,33 @@ export function AppsView({
     try {
       const plan = await pkgPrepareAction("purge_orphans", "flatpak", "all_orphans");
       setActivePlan(plan);
+      setActiveTarget({ action: "autoremove", backend: "flatpak", packageId: "" });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       onTriggerToast(`Failed preparing orphan purge: ${msg}`);
     }
   };
 
-  const handleConfirmPlan = () => {
-    if (!activePlan) return;
-    onTriggerToast(
-      `Package execution via atpd-helper D-Bus bridge is not wired yet (Plan #${activePlan.plan_id}).`
-    );
-    setActivePlan(null);
+  const handleConfirmPlan = async () => {
+    if (!activePlan || !activeTarget) return;
+    setExecutingPlan(true);
+    try {
+      const report = await pkgExecutePlan(
+        activeTarget.action,
+        activeTarget.backend,
+        activeTarget.packageId
+      );
+      onTriggerToast(
+        `Plan ${report.plan_id} executed: ${report.action_type} ${report.package_name || "orphans"} via the Polkit helper.`
+      );
+      setActivePlan(null);
+      await loadData();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      onTriggerToast(`Execution failed: ${msg}`);
+    } finally {
+      setExecutingPlan(false);
+    }
   };
 
   const filteredPackages = packages.filter((p) => {
@@ -321,11 +344,22 @@ export function AppsView({
                 <LinearButton
                   variant="primary"
                   size="sm"
-                  onClick={() =>
+                  onClick={() => {
+                    setActiveTarget({ action: "update", backend: "apt", packageId: "" });
                     onTriggerToast(
-                      "Bulk package update via atpd-helper D-Bus bridge is not wired yet."
-                    )
-                  }
+                      "Packages refresh from Flatpak and native backends; confirm the update to run it via the Polkit helper."
+                    );
+                    setActivePlan({
+                      plan_id: "update-all",
+                      action_type: "update",
+                      risk_tier: 2,
+                      target_package: "all updatable packages",
+                      affected_packages: updates.map((u) => u.package_id),
+                      download_bytes: 0,
+                      disk_delta_bytes: 0,
+                      requires_polkit: true,
+                    });
+                  }}
                 >
                   <Sparkles className="size-3.5" aria-hidden="true" />
                   <span>Update All ({updates.length})</span>
@@ -356,11 +390,23 @@ export function AppsView({
                   <LinearButton
                     variant="secondary"
                     size="sm"
-                    onClick={() =>
-                      onTriggerToast(
-                        `Update for ${up.package_id} via atpd-helper D-Bus bridge is not wired yet.`
-                      )
-                    }
+                    onClick={() => {
+                      setActiveTarget({
+                        action: "update",
+                        backend: up.backend,
+                        packageId: up.package_id,
+                      });
+                      setActivePlan({
+                        plan_id: `update-${up.package_id}`,
+                        action_type: "update",
+                        risk_tier: 2,
+                        target_package: up.package_id,
+                        affected_packages: [up.package_id],
+                        download_bytes: 0,
+                        disk_delta_bytes: 0,
+                        requires_polkit: true,
+                      });
+                    }}
                   >
                     Update
                   </LinearButton>
@@ -505,17 +551,25 @@ export function AppsView({
               </div>
             </div>
 
-            <div className="p-3 rounded-md bg-surface-2 border border-amber text-xs text-fg">
-              Direct D-Bus execution (`atpd-helper`) is tracked in P0-4 / P1-A and not wired yet. Clicking below closes this preview safely without mutating packages.
+            <div className="p-3 rounded-md bg-surface-2 border border-border text-xs text-muted">
+              Confirming hands this plan to the privileged helper
+              (`in.zvirox.AgenticTuneupHelper`) over the system D-Bus. Polkit will
+              ask you to authorize it before anything changes, and the action is
+              written to the audit trail.
             </div>
 
             <div className="flex justify-end gap-2 pt-1">
               <LinearButton variant="secondary" size="sm" onClick={() => setActivePlan(null)}>
                 Cancel
               </LinearButton>
-              <LinearButton variant="danger" size="sm" onClick={handleConfirmPlan}>
+              <LinearButton
+                variant="danger"
+                size="sm"
+                disabled={executingPlan || !activeTarget}
+                onClick={handleConfirmPlan}
+              >
                 <Trash2 className="size-3.5" aria-hidden="true" />
-                <span>Preview Plan (Not Executed)</span>
+                <span>{executingPlan ? "Executing..." : "Confirm & Execute"}</span>
               </LinearButton>
             </div>
           </>

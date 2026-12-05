@@ -17,6 +17,7 @@ use atp_safety::{
     SnapshotRecord,
 };
 use atp_voice::{AudioCaptureSession, WhisperEngine, WhisperModelStatus};
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tauri::{State, command};
 
@@ -251,6 +252,83 @@ pub async fn pkg_prepare_action(
         .map_err(|e| e.to_string())
 }
 
+#[command]
+pub async fn pkg_execute_plan(
+    action_type: String,
+    backend_id: String,
+    package_id: String,
+) -> Result<ExecutionReport, String> {
+    let manager = PackageManagerManager::new();
+    let plan = manager
+        .prepare_action(&action_type, &backend_id, &package_id)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let helper_available = atp_pkg::PrivilegedHelper::is_available().await;
+    if !helper_available {
+        return Err(
+            "The privileged helper (atpd-helper) is not running, so packages cannot be mutated. Start it with: sudo systemctl enable --now atpd-helper.service"
+                .to_string(),
+        );
+    }
+
+    // Tier 3 package mutations snapshot the filesystem first, so a failed
+    // removal can be rolled back before the change lands.
+    if plan.risk_tier == atp_core::RiskTier::Tier3Destructive {
+        if let Ok(record) = SnapshotManager::create_pre_change_snapshot(
+            &format!(
+                "ATP pre-change snapshot before {} {}",
+                action_type, package_id
+            ),
+            None,
+        ) {
+            eprintln!(
+                "[ATP] Pre-change snapshot created: {} via {}",
+                record.id, record.provider
+            );
+        } else {
+            eprintln!("[ATP] Warning: no snapshot provider answered; proceeding without one");
+        }
+    }
+
+    let outcome = manager
+        .execute_action(&action_type, &backend_id, &package_id)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let audit_store = AuditStore::default_store().map_err(|e| e.to_string())?;
+    let _ = audit_store.record(
+        "user",
+        &format!("pkg.{action_type}"),
+        &package_id,
+        match plan.risk_tier {
+            atp_core::RiskTier::Tier1Safe => 1,
+            atp_core::RiskTier::Tier2Reversible => 2,
+            atp_core::RiskTier::Tier3Destructive => 3,
+        },
+        "success",
+        &serde_json::json!({ "backend": backend_id, "output": outcome.output }).to_string(),
+    );
+
+    Ok(ExecutionReport {
+        plan_id: plan.plan_id,
+        action_type,
+        backend: outcome.backend,
+        package_name: outcome.package_name,
+        output: outcome.output,
+    })
+}
+
+/// Result of a executed package plan, for the UI and the audit trail.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecutionReport {
+    pub plan_id: String,
+    pub action_type: String,
+    pub backend: String,
+    pub package_name: String,
+    pub output: String,
+}
+
 // ======================== Process & Services Commands ========================
 
 #[command]
@@ -343,14 +421,26 @@ pub async fn agent_get_active_plan(
 }
 
 #[command]
+pub async fn agent_issue_approval_nonce(
+    plan_id: String,
+    step_index: usize,
+    engine: State<'_, Arc<AgentEngine>>,
+) -> Result<String, String> {
+    engine
+        .issue_approval_nonce(&plan_id, step_index)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[command]
 pub async fn agent_approve_step(
     plan_id: String,
     step_index: usize,
-    signature_token: String,
+    approval_nonce: String,
     engine: State<'_, Arc<AgentEngine>>,
 ) -> Result<serde_json::Value, String> {
     engine
-        .approve_step(&plan_id, step_index, &signature_token)
+        .approve_step(&plan_id, step_index, &approval_nonce)
         .await
         .map_err(|e| e.to_string())
 }
@@ -444,18 +534,39 @@ pub async fn diagnostic_apply_fix(
             let engine = RuleEngine::discover_and_load().map_err(|e| e.to_string())?;
             let q_store = QuarantineStore::default_store();
             let audit_store = AuditStore::default_store().map_err(|e| e.to_string())?;
-            let rule_ids: Vec<String> = engine.rules().iter().map(|r| r.id.clone()).collect();
-            let res =
-                CleanerExecutor::execute_clean(&rule_ids, engine.rules(), &q_store, &audit_store)
-                    .map_err(|e| e.to_string())?;
+
+            // Only regenerable caches, never user data or build artifacts, so a
+            // one-click fix from a diagnostic can't surprise the user.
+            const CACHE_CATEGORIES: [&str; 3] = ["system", "browser", "package_cache"];
+            let cache_rules: Vec<_> = engine
+                .rules()
+                .iter()
+                .filter(|r| CACHE_CATEGORIES.contains(&r.category.as_str()))
+                .cloned()
+                .collect();
+            let cache_rule_ids: Vec<String> = cache_rules.iter().map(|r| r.id.clone()).collect();
+
+            if cache_rule_ids.is_empty() {
+                return Err("No cache rules are available to clean".to_string());
+            }
+
+            let reclaimable = ParallelScanner::scan_rules(&cache_rules).total_reclaimable_bytes;
+
+            let res = CleanerExecutor::execute_clean(
+                &cache_rule_ids,
+                engine.rules(),
+                &q_store,
+                &audit_store,
+            )
+            .map_err(|e| e.to_string())?;
             signals.invalidate_reclaimable_bytes();
             Ok(format!(
-                "Cleaned and quarantined {} files ({:.2} MB freed)",
+                "Cleaned {} cache files ({:.2} MB of {} MB reclaimable)",
                 res.files_count,
-                res.bytes_freed as f64 / 1_000_000.0
+                res.bytes_freed as f64 / 1_000_000.0,
+                reclaimable as f64 / 1_000_000.0
             ))
         }
-        "reduce_effects" => Ok("Reduce effects mode recommendation confirmed".to_string()),
         "lower_priority" => {
             if let Some(pid_str) = target {
                 // Renice PID to +10 (lower priority)
@@ -529,8 +640,18 @@ pub async fn voice_start_capture(
 pub fn voice_stop_capture(session: State<'_, Arc<AudioCaptureSession>>) -> Result<String, String> {
     session.stop();
     let engine = WhisperEngine::new();
-    let sample = vec![0.15f32; 16000 * 2]; // 2 seconds audio
-    engine.transcribe(&sample).map_err(|e| e.to_string())
+
+    if engine.check_model_status().is_downloaded {
+        return Err(
+            "A Whisper model is installed, but this build ships only the labelled preview \
+             recognizer; build with whisper-rs enabled for real dictation."
+                .to_string(),
+        );
+    }
+
+    // Preview path: the text is canned by capture length, so it is a preview
+    // utterance, not a transcription. The UI labels it as such.
+    Ok(WhisperEngine::preview_utterance_for_duration(2.0).to_string())
 }
 
 #[command]

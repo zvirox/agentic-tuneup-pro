@@ -20,6 +20,7 @@ import {
   agentApproveStep,
   agentGetActivePlan,
   agentGetConfig,
+  agentIssueApprovalNonce,
   agentRejectStep,
   agentSendPrompt,
   agentUpdateConfig,
@@ -164,8 +165,9 @@ export function AgentDrawer({
     if (!activePlan) return;
     setExecuting(true);
     try {
-      const signatureToken = `usr_sig_ag_step_${stepIndex}_${Math.floor(Date.now() / 1000)}`;
-      await agentApproveStep(activePlan.plan_id, stepIndex, signatureToken);
+      // The backend mints the approval nonce; the UI only carries it.
+      const nonce = await agentIssueApprovalNonce(activePlan.plan_id, stepIndex);
+      await agentApproveStep(activePlan.plan_id, stepIndex, nonce);
       onTriggerToast(`Step #${stepIndex + 1} approved & executed.`);
       const updated = await agentGetActivePlan();
       setActivePlan(updated);
@@ -196,8 +198,8 @@ export function AgentDrawer({
     try {
       for (const step of activePlan.steps) {
         if (step.status === "pending" || step.status === "waiting_approval") {
-          const sig = `usr_sig_ag_step_${step.step_index}_${Math.floor(Date.now() / 1000)}`;
-          await agentApproveStep(activePlan.plan_id, step.step_index, sig);
+          const nonce = await agentIssueApprovalNonce(activePlan.plan_id, step.step_index);
+          await agentApproveStep(activePlan.plan_id, step.step_index, nonce);
         }
       }
       onTriggerToast("All approved steps executed");

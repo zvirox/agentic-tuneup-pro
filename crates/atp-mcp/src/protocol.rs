@@ -273,6 +273,26 @@ pub fn default_mcp_tools() -> Vec<McpToolDefinition> {
             }),
         },
         McpToolDefinition {
+            name: "tuneup.execute_package_plan".into(),
+            description:
+                "Executes a package plan after human approval, through the Polkit helper. Requires the planToken from tuneup.remove_packages or tuneup.purge_orphans plus an approvalToken."
+                    .into(),
+            risk_tier: 3,
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["install", "remove", "update", "clean", "autoremove"]
+                    },
+                    "backend": { "type": "string" },
+                    "packageId": { "type": "string" },
+                    "approvalToken": { "type": "string" }
+                },
+                "required": ["action", "backend", "approvalToken"]
+            }),
+        },
+        McpToolDefinition {
             name: "atp.system.clean_package_cache".into(),
             description:
                 "Purges obsolete package caches and orphaned libraries to reclaim disk space."

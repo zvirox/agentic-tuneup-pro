@@ -166,12 +166,14 @@ dependencies = [
  "atp-cleaner",
  "atp-core",
  "atp-monitor",
+ "atp-pkg",
  "atp-procs",
  "atp-safety",
  "fastrand",
  "libc",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "starship-plugin",
  "sysinfo",
  "thiserror 2.0.21",
@@ -202,6 +204,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "zbus",
 ]
 
 [[package]]
