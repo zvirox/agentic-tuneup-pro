@@ -126,6 +126,8 @@ fn main() {
             commands::service_control,
             commands::autostart_list,
             commands::autostart_toggle,
+            commands::startup_analyze,
+            commands::startup_find_leftovers,
             commands::agent_send_prompt,
             commands::agent_get_active_plan,
             commands::agent_issue_approval_nonce,

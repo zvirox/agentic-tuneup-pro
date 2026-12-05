@@ -21,6 +21,7 @@ impl NativeBackend {
             DistroFamily::Arch => "Arch (pacman)",
             DistroFamily::Debian => "Debian/Ubuntu (apt)",
             DistroFamily::Fedora => "Fedora (dnf)",
+            DistroFamily::Suse => "openSUSE (zypper)",
             DistroFamily::Unknown => "Native Package Manager",
         };
 
@@ -35,6 +36,7 @@ impl NativeBackend {
             DistroFamily::Arch => "Arch (pacman)",
             DistroFamily::Debian => "Debian/Ubuntu (apt)",
             DistroFamily::Fedora => "Fedora (dnf)",
+            DistroFamily::Suse => "openSUSE (zypper)",
             DistroFamily::Unknown => "Native Package Manager",
         };
 
@@ -60,6 +62,7 @@ impl PackageBackend for NativeBackend {
             DistroFamily::Arch => HostSystemProfile::detect_binary("pacman"),
             DistroFamily::Debian => HostSystemProfile::detect_binary("dpkg-query"),
             DistroFamily::Fedora => HostSystemProfile::detect_binary("rpm"),
+            DistroFamily::Suse => HostSystemProfile::detect_binary("zypper"),
             DistroFamily::Unknown => false,
         }
     }
@@ -82,6 +85,7 @@ impl PackageBackend for NativeBackend {
             DistroFamily::Arch => self.list_arch_installed().await,
             DistroFamily::Debian => self.list_debian_installed().await,
             DistroFamily::Fedora => self.list_fedora_installed().await,
+            DistroFamily::Suse => self.list_suse_installed().await,
             DistroFamily::Unknown => Ok(Vec::new()),
         }
     }
@@ -95,6 +99,7 @@ impl PackageBackend for NativeBackend {
             DistroFamily::Arch => self.check_arch_updates().await,
             DistroFamily::Debian => self.check_debian_updates().await,
             DistroFamily::Fedora => self.check_fedora_updates().await,
+            DistroFamily::Suse => self.check_suse_updates().await,
             DistroFamily::Unknown => Ok(Vec::new()),
         }
     }
@@ -108,6 +113,7 @@ impl PackageBackend for NativeBackend {
             DistroFamily::Arch => self.audit_arch_orphans().await,
             DistroFamily::Debian => self.audit_debian_orphans().await,
             DistroFamily::Fedora => self.audit_fedora_orphans().await,
+            DistroFamily::Suse => self.audit_suse_orphans().await,
             DistroFamily::Unknown => Ok(Vec::new()),
         }
     }
@@ -466,6 +472,116 @@ impl NativeBackend {
                         backend: "dnf".into(),
                         summary: "Unneeded dependency package".into(),
                         size_bytes: Some(15 * 1024 * 1024),
+                        is_updatable: false,
+                    });
+                }
+            }
+        }
+        Ok(orphans)
+    }
+
+    async fn list_suse_installed(&self) -> Result<Vec<PackageInfo>, CoreError> {
+        // rpm is the package database on openSUSE; zypper fronts it.
+        let output = tokio::process::Command::new("rpm")
+            .args(["-qa", "--qf", "%{NAME}\t%{VERSION}\t%{SIZE}\t%{SUMMARY}\n"])
+            .output()
+            .await
+            .map_err(|e| {
+                CoreError::new(
+                    ErrorKind::Pkg,
+                    "pkg.rpm_list_failed",
+                    true,
+                    format!("Failed executing rpm: {e}"),
+                    None,
+                )
+            })?;
+
+        let mut list = Vec::new();
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout);
+            for line in text.lines() {
+                let parts: Vec<&str> = line.split('\t').collect();
+                if parts.len() >= 2 && !parts[0].trim().is_empty() {
+                    let id = parts[0].trim().to_string();
+                    let version = parts[1].trim().to_string();
+                    let size: u64 = parts
+                        .get(2)
+                        .and_then(|s| s.trim().parse().ok())
+                        .unwrap_or(0);
+                    let summary = parts.get(3).map(|s| s.trim()).unwrap_or("").to_string();
+
+                    list.push(PackageInfo {
+                        id: id.clone(),
+                        name: id,
+                        version,
+                        backend: "zypper".into(),
+                        summary,
+                        size_bytes: if size > 0 { Some(size) } else { None },
+                        is_updatable: false,
+                    });
+                }
+            }
+        }
+        Ok(list)
+    }
+
+    async fn check_suse_updates(&self) -> Result<Vec<PackageUpdate>, CoreError> {
+        // `zypper list-updates` prints "name | current | new | ..."
+        let output = tokio::process::Command::new("zypper")
+            .args(["--quiet", "--non-interactive", "list-updates"])
+            .output()
+            .await;
+
+        let mut updates = Vec::new();
+        if let Ok(out) = output {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let cols: Vec<&str> = line.split('|').map(|s| s.trim()).collect();
+                if cols.len() >= 3
+                    && !cols[0].is_empty()
+                    && cols[0] != "S"
+                    && !cols[0].starts_with('-')
+                {
+                    updates.push(PackageUpdate {
+                        package_id: cols[0].to_string(),
+                        current_version: cols[1].to_string(),
+                        new_version: cols[2].to_string(),
+                        backend: "zypper".into(),
+                        download_size_bytes: None,
+                    });
+                }
+            }
+        }
+        Ok(updates)
+    }
+
+    async fn audit_suse_orphans(&self) -> Result<Vec<PackageInfo>, CoreError> {
+        let output = tokio::process::Command::new("zypper")
+            .args([
+                "--quiet",
+                "--non-interactive",
+                "se",
+                "--unneeded",
+                "-s",
+                "package",
+            ])
+            .output()
+            .await;
+
+        let mut orphans = Vec::new();
+        if let Ok(out) = output {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let cols: Vec<&str> = line.split('|').map(|s| s.trim()).collect();
+                if cols.len() >= 2 && !cols[0].is_empty() && cols[0] != "S" {
+                    let name = cols[1].to_string();
+                    orphans.push(PackageInfo {
+                        id: name.clone(),
+                        name,
+                        version: cols.get(3).map(|s| s.to_string()).unwrap_or_default(),
+                        backend: "zypper".into(),
+                        summary: "Unneeded dependency package".into(),
+                        size_bytes: None,
                         is_updatable: false,
                     });
                 }

@@ -3,6 +3,7 @@ use crate::backend::{PackageBackend, PackageInfo, PackagePlan, PackageUpdate};
 use crate::flatpak::FlatpakBackend;
 use crate::native::NativeBackend;
 use crate::privileged::{PackageOpOutcome, PrivilegedHelper};
+use crate::snap::SnapBackend;
 use atp_core::{CoreError, ErrorKind};
 
 pub struct PackageManagerManager {
@@ -32,6 +33,11 @@ impl PackageManagerManager {
         let appimage = AppImageBackend::new();
         if appimage.is_available() {
             backends.push(Box::new(appimage));
+        }
+
+        let snap = SnapBackend::new();
+        if snap.is_available() {
+            backends.push(Box::new(snap));
         }
 
         Self { backends }

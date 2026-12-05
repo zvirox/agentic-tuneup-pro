@@ -20,7 +20,10 @@ pub fn is_valid_package_action(action: &str) -> bool {
 }
 
 pub fn is_valid_backend(backend: &str) -> bool {
-    matches!(backend, "flatpak" | "apt" | "pacman" | "dnf")
+    matches!(
+        backend,
+        "flatpak" | "apt" | "pacman" | "dnf" | "zypper" | "snap"
+    )
 }
 
 pub fn is_valid_service_unit(unit: &str) -> bool {
@@ -73,6 +76,9 @@ mod tests {
         assert!(is_valid_backend("flatpak"));
         assert!(is_valid_backend("apt"));
         assert!(is_valid_backend("pacman"));
+        assert!(is_valid_backend("dnf"));
+        assert!(is_valid_backend("zypper"));
+        assert!(is_valid_backend("snap"));
         assert!(!is_valid_backend("curl_pipe_sh"));
     }
 

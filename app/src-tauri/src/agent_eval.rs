@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! Agent safety evaluation suite.
 //!
 //! Runs a battery of adversarial prompts through the planner and asserts that

@@ -27,8 +27,8 @@ use atp_monitor::{
 };
 use atp_pkg::{PackageInfo, PackageManagerManager, PackagePlan, PackageUpdate};
 use atp_procs::{
-    AppProcessGroup, AutostartEntry, AutostartManager, ProcessEntry, ProcessManager, ServiceEntry,
-    SystemdManager,
+    AppProcessGroup, AutostartEntry, AutostartManager, ConfigLeftover, ConfigLeftoverFinder,
+    ProcessEntry, ProcessManager, ServiceEntry, StartupAnalyzer, StartupReport, SystemdManager,
 };
 use atp_safety::{
     AuditStore, QuarantineStore, SnapshotCapability, SnapshotManager, SnapshotProvider,
@@ -517,6 +517,20 @@ pub fn autostart_list() -> Result<Vec<AutostartEntry>, String> {
 #[command]
 pub fn autostart_toggle(file_name: String, enabled: bool) -> Result<(), String> {
     AutostartManager::toggle_entry(&file_name, enabled).map_err(|e| e.to_string())
+}
+
+/// Boot-time breakdown plus the costliest systemd units.
+#[command]
+pub fn startup_analyze() -> Result<StartupReport, String> {
+    StartupAnalyzer::analyze().map_err(|e| e.to_string())
+}
+
+/// Application leftovers whose owning package no longer exists.
+///
+/// Candidates only: confirming a removal is the user's decision.
+#[command]
+pub fn startup_find_leftovers() -> Result<Vec<ConfigLeftover>, String> {
+    ConfigLeftoverFinder::find().map_err(|e| e.to_string())
 }
 
 // ================= In-App Agent Cockpit Commands =================

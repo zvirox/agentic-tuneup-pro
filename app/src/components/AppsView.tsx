@@ -251,7 +251,7 @@ export function AppsView({
                 <span className="text-muted flex items-center gap-1 mr-1">
                   <Filter className="size-3" aria-hidden="true" /> Source:
                 </span>
-                {(["all", "flatpak", "pacman", "apt", "appimage"] as const).map((source) => (
+                {(["all", "flatpak", "pacman", "apt", "dnf", "zypper", "snap", "appimage"] as const).map((source) => (
                   <button
                     key={source}
                     type="button"

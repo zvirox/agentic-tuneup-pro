@@ -33,6 +33,8 @@ impl AgenticTuneupHelper {
             "flatpak" => Self::exec_flatpak(action, package_name).await?,
             "apt" => Self::exec_apt(action, package_name).await?,
             "pacman" => Self::exec_pacman(action, package_name).await?,
+            "zypper" => Self::exec_zypper(action, package_name).await?,
+            "snap" => Self::exec_snap(action, package_name).await?,
             _ => return Err(fdo::Error::NotSupported("Backend not supported".into())),
         };
 
@@ -163,6 +165,70 @@ impl AgenticTuneupHelper {
         Ok(String::from_utf8_lossy(&res.stdout).to_string())
     }
 
+    async fn exec_zypper(action: &str, package: &str) -> fdo::Result<String> {
+        let mut cmd = tokio::process::Command::new("zypper");
+        cmd.args(["--non-interactive", "--no-refresh"]);
+        match action {
+            "install" => {
+                cmd.args(["install", package]);
+            }
+            "remove" => {
+                cmd.args(["remove", package]);
+            }
+            "update" => {
+                cmd.arg("update");
+            }
+            "clean" => {
+                cmd.args(["clean", "--all"]);
+            }
+            "autoremove" => {
+                cmd.arg("remove");
+            }
+            _ => {
+                return Err(fdo::Error::InvalidArgs(
+                    "Unsupported action for zypper".into(),
+                ));
+            }
+        }
+
+        let res = cmd
+            .output()
+            .await
+            .map_err(|e| fdo::Error::Failed(format!("Failed executing zypper: {e}")))?;
+
+        Ok(String::from_utf8_lossy(&res.stdout).to_string())
+    }
+
+    async fn exec_snap(action: &str, package: &str) -> fdo::Result<String> {
+        let mut cmd = tokio::process::Command::new("snap");
+        match action {
+            "install" => {
+                cmd.args(["install", package]);
+            }
+            "remove" => {
+                cmd.args(["remove", package]);
+            }
+            "update" => {
+                cmd.arg("refresh");
+            }
+            "clean" => {
+                cmd.args(["remove", "--purge"]);
+            }
+            _ => {
+                return Err(fdo::Error::InvalidArgs(
+                    "Unsupported action for snap".into(),
+                ));
+            }
+        }
+
+        let res = cmd
+            .output()
+            .await
+            .map_err(|e| fdo::Error::Failed(format!("Failed executing snap: {e}")))?;
+
+        Ok(String::from_utf8_lossy(&res.stdout).to_string())
+    }
+
     async fn exec_pacman(action: &str, package: &str) -> fdo::Result<String> {
         let mut cmd = tokio::process::Command::new("pacman");
         match action {
@@ -233,9 +299,9 @@ mod tests {
             .await;
         assert!(matches!(res1, Err(fdo::Error::InvalidArgs(_))));
 
-        // Reject unsupported backend
+        // Reject a backend that does not exist at all
         let res2 = helper
-            .handle_manage_package("install", "snap", "testapp")
+            .handle_manage_package("install", "curl_pipe_sh", "testapp")
             .await;
         assert!(matches!(res2, Err(fdo::Error::InvalidArgs(_))));
 

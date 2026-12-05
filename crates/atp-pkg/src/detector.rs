@@ -6,6 +6,7 @@ pub enum DistroFamily {
     Arch,
     Debian,
     Fedora,
+    Suse,
     Unknown,
 }
 
@@ -69,6 +70,8 @@ impl HostSystemProfile {
                 || id_like.contains("rhel")
             {
                 DistroFamily::Fedora
+            } else if id == "opensuse" || id.contains("suse") || id_like.contains("suse") {
+                DistroFamily::Suse
             } else {
                 DistroFamily::Unknown
             };

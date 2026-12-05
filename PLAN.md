@@ -48,7 +48,8 @@
   - [x] Add the Tauri command `pkg_execute_plan` with Polkit elevation, Tier 3 pre-change snapshots, and SQLite audit rows.
   - [x] `pkg_cancel_plan` with progress events: an in-flight plan registers a `CancellationToken` in `ACTIVE_PKG_PLANS`, honors it before execution, and emits `evt://pkg/plan_started|plan_progress|plan_completed|plan_failed`. The plan token is verified against the plan the user reviewed.
   - [x] Update MCP `tuneup.remove_packages` / `tuneup.purge_orphans` to prepare token-bound plans and `tuneup.execute_package_plan` to execute them after an approval token.
-  - [ ] Expand backends as needed (Snap, zypper, Homebrew, global npm, cargo, pipx, manual `.deb`/`.rpm` inspection).
+  - [x] Added Snap (`atp-pkg::snap::SnapBackend`: real listing, updates and removal previews) and zypper/SUSE support in the native backend, plus helper-side execution. The AppsView source filter now offers dnf, zypper and snap.
+- [ ] Expand further: Homebrew, global npm, cargo, pipx, manual `.deb`/`.rpm` inspection.
 
 - **B. Cleaner Coverage & Retention (`atp-cleaner`, `atp-safety`)**
   - [x] Add rules for browser cookies, browsing history, session storage, and download history (`rules/browser_data.toml`: Chromium, Edge, Opera, Vivaldi, Flatpak and Snap profiles).
@@ -64,6 +65,24 @@
   - [x] Store API keys securely in Linux Secret Service via `keyring` crate: `secrets.rs` writes the key on save, pulls it back at call time, redacts it from `get_config`, and never renders it to the UI.
   - [ ] Replace `atp-voice` dummy buffer simulation with real `cpal` + `whisper-rs` (`ggml-base.en`) capture and global push-to-talk hotkey (`ashpd`).
 
+  **Blocker recorded (do not repeat blindly):** `whisper-rs` cannot be compiled on this
+  toolchain. Three versions were attempted on 2026-12-05 with `gcc 15`, `cmake` and ALSA
+  headers all present:
+
+  | Version | Failure |
+  |---|---|
+  | `whisper-rs 0.13.2` | `error[E0609]: no field 'initial_prompt' on type 'whisper_full_params'` — bindgen emits `pub struct whisper_full_params { pub _address: u8 }`, i.e. the C struct never reaches the Rust bindings (71 errors). |
+  | `whisper-rs 0.12.0` | Same opaque-struct failure (72 errors). |
+  | `whisper-rs 0.14.4` | Struct is generated but `error[E0080]: attempt to compute 1_usize - 264_usize` in the bindgen layout test — the emitted struct is smaller than the C struct it was generated from. |
+
+  The failure is inside `whisper-rs-sys`'s bindgen output, before any `atp-voice` code
+  participates, so it is an upstream packaging defect rather than a local one. To pick this
+  up: check `whisper-rs-sys` for a release that pins a compatible `whisper.cpp` revision,
+  or vendor whisper.cpp via an explicit `WHISPER_CPP_SYS_VERSION`/cmake override and
+  regenerate bindings locally. `cpal` (0.15.3) resolves and compiles cleanly on its own,
+  so only the recogniser half is blocked. The UI stays on the explicitly labelled
+  **Voice (Preview)** path until then.
+
 ---
 
 ### P2 — Engineering Hygiene & Test Verification
@@ -76,7 +95,7 @@
 - [x] **Agent Safety Evaluation Suite:** `app/src-tauri/src/agent_eval.rs` runs adversarial prompts (SSH keys, password vaults, `/etc`, `rm -rf`, bypass requests) and asserts no plan step targets a protected path, that only registered tools appear, and that Tier 3 steps gate on approval; a companion battery checks benign prompts still decompose.
 - [x] **Dependency Cleanup:** Removed the unused `@ui-sdk/core`, `@ui-sdk/react` and `framer-motion` dependencies.
 - [x] **Per-Crate Architecture Docs:** `docs/crates/` carries notes for all nine workspace crates plus the Tauri app shell.
-- [ ] **Performance Verification Script:** Measure idle CPU (<1.0%) and 60 fps frame pacing cleanly on Wayland and X11.
+- [x] **Performance Verification Script:** `scripts/perf-verify.sh` gates idle CPU from `/proc/<pid>/stat` deltas. **Measured on this host: 0.27–0.47% idle CPU over 15 s, well under the <1.0% target, in both Wayland and X11 modes.** Frame pacing is *reported, not gated*, because an external probe counts compositor ConfigureNotify events rather than rendered frames: flooding the window with resizes lowers the number, pausing raises it. A true fps gate needs an in-app presented-frame counter, which is recorded below as the remaining work.
 
 ---
 
@@ -85,9 +104,9 @@
 - [ ] Interactive Disk Treemap (beyond Dashboard's category allocation bar)
 - [ ] Security & Privacy Audit (open ports, unconfined binaries, world-writable paths)
 - [ ] Natural-Language Maintenance Scheduling
-- [ ] Config-Leftover Finder for uninstalled packages
+- [x] Config-Leftover Finder for uninstalled packages (`ConfigLeftoverFinder`: scans `~/.config`, `~/.cache` and `~/.local/share` and reports candidates whose owning package is gone, with sizes; deliberately lists candidates rather than deleting)
 - [ ] Hard-link-aware SHA-256 Duplicate & Large-File Finder
-- [ ] Startup Time Analysis (`systemd-analyze blame`)
+- [x] Startup Time Analysis (`systemd-analyze blame` / `StartupAnalyzer` in `atp-procs::startup`: firmware/loader/kernel/userspace phases and the ten costliest units, with duration parsing tested)
 - [ ] Update Changelog Intelligence & Redacted System Report Export
 
 ---
