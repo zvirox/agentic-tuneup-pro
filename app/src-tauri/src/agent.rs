@@ -4,6 +4,53 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
+const TOOL_GET_HEALTH: &str = "tuneup.get_health";
+const TOOL_SCAN_JUNK: &str = "tuneup.scan_junk";
+const TOOL_CLEAN_JUNK: &str = "tuneup.clean_junk";
+const TOOL_RESTORE_QUARANTINE: &str = "tuneup.restore_quarantine";
+const TOOL_LIST_ORPHANS: &str = "tuneup.list_orphans";
+const TOOL_PURGE_ORPHANS: &str = "tuneup.purge_orphans";
+const TOOL_LIST_PROCESSES: &str = "tuneup.list_processes";
+const TOOL_GET_AUDIT_LOG: &str = "tuneup.get_audit_log";
+
+/// Tools an LLM planner may emit. Anything outside this list is dropped so a
+/// hallucinated or injected tool name can never become a plan step.
+const LLM_ALLOWED_TOOLS: &[&str] = &[
+    TOOL_GET_HEALTH,
+    TOOL_SCAN_JUNK,
+    TOOL_CLEAN_JUNK,
+    TOOL_RESTORE_QUARANTINE,
+    TOOL_LIST_ORPHANS,
+    TOOL_PURGE_ORPHANS,
+    TOOL_LIST_PROCESSES,
+    TOOL_GET_AUDIT_LOG,
+];
+const MAX_LLM_STEPS: usize = 5;
+
+/// One step as returned by an LLM planner.
+#[derive(Debug, Clone, Deserialize)]
+struct LlmStep {
+    tool_name: String,
+    description: String,
+    /// 1 = read-only, 2 = reversible, 3 = destructive.
+    risk_tier: u8,
+    #[serde(default)]
+    arguments: serde_json::Value,
+}
+
+/// `{ "steps": [...] }` or a bare `[ ... ]` both parse.
+#[derive(Debug, Clone, Deserialize)]
+struct LlmPlanEnvelope {
+    steps: Vec<LlmStep>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum LlmPlanResponse {
+    Envelope(LlmPlanEnvelope),
+    Bare(Vec<LlmStep>),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LlmProviderKind {
@@ -48,6 +95,155 @@ pub struct AgentEngine {
     dispatcher: Arc<McpDispatcher>,
 }
 
+/// Strips an optional markdown fence around an LLM JSON reply.
+fn strip_markdown_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let body = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .unwrap_or(trimmed);
+    body.trim().trim_end_matches("```").trim()
+}
+
+/// Parses a schema-validated LLM plan reply into a `Plan`.
+///
+/// Steps using an unknown tool, an out-of-range risk tier or an empty
+/// description are dropped; a reply with nothing left is an error so the
+/// caller falls back to the offline heuristic planner.
+fn parse_llm_plan(req_id: &str, user_intent: &str, raw: &str) -> Result<Plan, CoreError> {
+    let invalid = |why: &str| {
+        CoreError::new(
+            ErrorKind::Ipc,
+            "agent.ollama_invalid_plan",
+            false,
+            format!("Ollama returned a plan ATP cannot use: {why}"),
+            Some(serde_json::json!({ "reason": why })),
+        )
+    };
+
+    let response: LlmPlanResponse =
+        serde_json::from_str(strip_markdown_fence(raw)).map_err(|e| invalid(&e.to_string()))?;
+
+    let steps = match response {
+        LlmPlanResponse::Envelope(envelope) => envelope.steps,
+        LlmPlanResponse::Bare(steps) => steps,
+    };
+
+    if steps.is_empty() {
+        return Err(invalid("plan contained no steps"));
+    }
+    if steps.len() > MAX_LLM_STEPS {
+        return Err(invalid("plan exceeded the 5-step cap"));
+    }
+
+    let mut plan = Plan::new(req_id, user_intent);
+    for (index, step) in steps.into_iter().enumerate() {
+        if !LLM_ALLOWED_TOOLS.contains(&step.tool_name.as_str()) {
+            continue;
+        }
+        if step.description.trim().is_empty() {
+            continue;
+        }
+        let risk_tier = match step.risk_tier {
+            1 => RiskTier::Tier1Safe,
+            2 => RiskTier::Tier2Reversible,
+            3 => RiskTier::Tier3Destructive,
+            _ => continue,
+        };
+        let arguments = if step.arguments.is_null() {
+            serde_json::json!({})
+        } else {
+            step.arguments.clone()
+        };
+
+        plan.add_step(Step::new(
+            format!("{req_id}_s{index}"),
+            index,
+            step.tool_name.clone(),
+            risk_tier,
+            step.description.clone(),
+            arguments,
+        ));
+    }
+
+    if plan.steps.is_empty() {
+        return Err(invalid("no step used an allowed tool"));
+    }
+
+    Ok(plan)
+}
+
+/// Reads the `ruleIds` argument of a `clean_junk` step.
+fn rule_ids_from(arguments: &serde_json::Value) -> Vec<String> {
+    arguments
+        .get("ruleIds")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Sums the reclaimable bytes of the requested rules inside a `scan_junk` result.
+/// Returns the byte total and how many of the requested rules had a measurement.
+fn reclaimable_for_rules(scan: &serde_json::Value, rule_ids: &[String]) -> (u64, usize) {
+    if rule_ids.is_empty() {
+        return (0, 0);
+    }
+
+    let mut bytes = 0u64;
+    let mut matched = 0usize;
+    for rule in scan
+        .get("categories")
+        .and_then(|c| c.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|cat| cat.get("rules"))
+        .filter_map(|r| r.as_array())
+        .flatten()
+    {
+        let id = rule.get("rule_id").and_then(|v| v.as_str()).unwrap_or("");
+        if rule_ids.iter().any(|requested| requested == id) {
+            bytes += rule
+                .get("reclaimable_bytes")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            matched += 1;
+        }
+    }
+    (bytes, matched)
+}
+
+/// Sums the reported footprints of a `list_orphans` result, and how many orphans there were.
+fn orphan_footprint(listing: &serde_json::Value) -> (u64, usize) {
+    let orphans = listing
+        .get("orphans")
+        .and_then(|o| o.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let bytes = orphans
+        .iter()
+        .filter_map(|o| o.get("size_bytes"))
+        .filter_map(|v| v.as_u64())
+        .sum();
+
+    (bytes, orphans.len())
+}
+
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
+}
+
 impl AgentEngine {
     pub fn new(dispatcher: Arc<McpDispatcher>) -> Self {
         Self {
@@ -85,16 +281,16 @@ impl AgentEngine {
             ));
         }
 
-        let plan = match self.config.read().await.provider {
-            LlmProviderKind::SovereignOffline => Self::decompose_heuristic(&req_id, trimmed),
-            LlmProviderKind::Ollama => self
-                .decompose_with_ollama(&req_id, trimmed)
-                .await
-                .unwrap_or_else(|_| Self::decompose_heuristic(&req_id, trimmed)),
-            LlmProviderKind::Claude | LlmProviderKind::OpenAi => {
-                Self::decompose_heuristic(&req_id, trimmed)
+        let mut plan = self.plan_steps(&req_id, trimmed).await;
+        // A failed measurement must never become a fabricated figure: keep the
+        // plan and drop the numbers so the user can still review every step.
+        if let Err(e) = self.attach_measured_deltas(&mut plan).await {
+            eprintln!("[ATP] Plan disk-delta measurement failed: {e}");
+            plan.total_disk_delta_bytes = 0;
+            for step in &mut plan.steps {
+                step.diff_summary = None;
             }
-        };
+        }
 
         {
             let mut active = self.active_plan.write().await;
@@ -105,7 +301,9 @@ impl AgentEngine {
     }
 
     /// Intelligent offline heuristic planner providing sub-second decomposition
-    /// without network dependencies.
+    /// without network dependencies. It decides *which* tools to run; the bytes
+    /// each step will actually move come from a live measurement attached by
+    /// `attach_measured_deltas`, so no plan ships a guessed number.
     fn decompose_heuristic(req_id: &str, prompt: &str) -> Plan {
         let mut plan = Plan::new(req_id, prompt);
         let lower = prompt.to_lowercase();
@@ -115,24 +313,20 @@ impl AgentEngine {
             plan.add_step(Step::new(
                 format!("{req_id}_s0"),
                 0,
-                "tuneup.list_orphans",
+                TOOL_LIST_ORPHANS,
                 RiskTier::Tier1Safe,
                 "Audit unreferenced runtime dependencies and orphaned packages",
                 serde_json::json!({}),
             ));
 
-            let mut purge_step = Step::new(
+            plan.add_step(Step::new(
                 format!("{req_id}_s1"),
                 1,
-                "tuneup.purge_orphans",
+                TOOL_PURGE_ORPHANS,
                 RiskTier::Tier3Destructive,
                 "Purge unused package dependencies and Flatpak runtimes (Root action)",
                 serde_json::json!({ "backend": "all" }),
-            );
-            purge_step.diff_summary =
-                Some("Frees up ~800 MB across Flatpak and native runtimes".into());
-            plan.add_step(purge_step);
-            plan.total_disk_delta_bytes = -800_000_000;
+            ));
         } else if lower.contains("slow")
             || lower.contains("cpu")
             || lower.contains("hot")
@@ -143,7 +337,7 @@ impl AgentEngine {
             plan.add_step(Step::new(
                 format!("{req_id}_s0"),
                 0,
-                "tuneup.get_health",
+                TOOL_GET_HEALTH,
                 RiskTier::Tier1Safe,
                 "Calculate live hardware health score, thermal status, and deductions",
                 serde_json::json!({}),
@@ -152,7 +346,7 @@ impl AgentEngine {
             plan.add_step(Step::new(
                 format!("{req_id}_s1"),
                 1,
-                "tuneup.list_processes",
+                TOOL_LIST_PROCESSES,
                 RiskTier::Tier1Safe,
                 "Inspect top runaway processes grouped by CPU and memory consumption",
                 serde_json::json!({ "sortBy": if lower.contains("ram") || lower.contains("memory") { "memory" } else { "cpu" }, "limit": 15 }),
@@ -162,7 +356,7 @@ impl AgentEngine {
             plan.add_step(Step::new(
                 format!("{req_id}_s0"),
                 0,
-                "tuneup.get_audit_log",
+                TOOL_GET_AUDIT_LOG,
                 RiskTier::Tier1Safe,
                 "Query latest quarantine session ID from immutable audit trail",
                 serde_json::json!({ "limit": 5 }),
@@ -171,7 +365,7 @@ impl AgentEngine {
             let mut restore_step = Step::new(
                 format!("{req_id}_s1"),
                 1,
-                "tuneup.restore_quarantine",
+                TOOL_RESTORE_QUARANTINE,
                 RiskTier::Tier2Reversible,
                 "Restore quarantined files atomically back to original paths",
                 serde_json::json!({ "sessionId": "latest" }),
@@ -184,27 +378,41 @@ impl AgentEngine {
             plan.add_step(Step::new(
                 format!("{req_id}_s0"),
                 0,
-                "tuneup.scan_junk",
+                TOOL_SCAN_JUNK,
                 RiskTier::Tier1Safe,
                 "Scan system, browser, and package caches for reclaimable files",
                 serde_json::json!({ "categories": ["system", "browser", "package_cache", "dev"] }),
             ));
 
-            let mut clean_step = Step::new(
+            plan.add_step(Step::new(
                 format!("{req_id}_s1"),
                 1,
-                "tuneup.clean_junk",
+                TOOL_CLEAN_JUNK,
                 RiskTier::Tier2Reversible,
                 "Move safe cache and temporary file targets into atomic quarantine store",
                 serde_json::json!({ "ruleIds": ["system-tmp", "chrome-cache", "system-thumbnails", "stale-node-modules"] }),
-            );
-            clean_step.diff_summary =
-                Some("Reclaims ~4.2 GB of storage with instant 1-click Undo".into());
-            plan.add_step(clean_step);
-            plan.total_disk_delta_bytes = -4_509_715_660;
+            ));
         }
 
         plan
+    }
+
+    /// Picks the planner for the configured provider. The Ollama planner falls
+    /// back to the offline heuristic planner whenever its reply is unusable.
+    async fn plan_steps(&self, req_id: &str, prompt: &str) -> Plan {
+        match self.config.read().await.provider {
+            LlmProviderKind::SovereignOffline => Self::decompose_heuristic(req_id, prompt),
+            LlmProviderKind::Ollama => match self.decompose_with_ollama(req_id, prompt).await {
+                Ok(plan) => plan,
+                Err(e) => {
+                    eprintln!("[ATP] Ollama planning failed, using offline planner: {e}");
+                    Self::decompose_heuristic(req_id, prompt)
+                }
+            },
+            LlmProviderKind::Claude | LlmProviderKind::OpenAi => {
+                Self::decompose_heuristic(req_id, prompt)
+            }
+        }
     }
 
     /// Interacts with local Ollama service to obtain natural-language decomposition.
@@ -232,12 +440,20 @@ impl AgentEngine {
                 )
             })?;
 
-        let system_prompt = "You are Agentic Tuneup Pro. Given a user request, suggest clean steps using tools: tuneup.scan_junk, tuneup.clean_junk, tuneup.get_health, tuneup.list_orphans, tuneup.purge_orphans. Respond concisely.";
+        let allowed = LLM_ALLOWED_TOOLS.join(", ");
+        let system_prompt = format!(
+            "You are Agentic Tuneup Pro. Given a user request, reply with ONLY a JSON object \
+             of the form {{\"steps\":[{{\"tool_name\":\"...\",\"description\":\"...\",\
+             \"risk_tier\":1,\"arguments\":{{}}}}]}} and nothing else. Use at most 5 steps. \
+             risk_tier: 1 = read-only, 2 = reversible, 3 = destructive. \
+             Allowed tools: {allowed}."
+        );
 
         let req_body = serde_json::json!({
             "model": model,
             "prompt": format!("System: {}\nUser: {}\nPlan:", system_prompt, prompt),
-            "stream": false
+            "stream": false,
+            "format": "json"
         });
 
         let url = format!("{}/api/generate", endpoint.trim_end_matches('/'));
@@ -256,18 +472,139 @@ impl AgentEngine {
                 )
             })?;
 
-        if res.status().is_success() {
-            // Successfully communicated with Ollama; return structured plan
-            Ok(Self::decompose_heuristic(req_id, prompt))
-        } else {
-            Err(CoreError::new(
+        if !res.status().is_success() {
+            return Err(CoreError::new(
                 ErrorKind::Ipc,
                 "agent.ollama_error",
                 true,
                 "Ollama returned error status",
                 None,
-            ))
+            ));
         }
+
+        let body: serde_json::Value = res.json().await.map_err(|e| {
+            CoreError::new(
+                ErrorKind::Ipc,
+                "agent.ollama_bad_payload",
+                true,
+                format!("Ollama returned an unreadable payload: {e}"),
+                None,
+            )
+        })?;
+
+        let reply = body
+            .get("response")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                CoreError::new(
+                    ErrorKind::Ipc,
+                    "agent.ollama_missing_reply",
+                    true,
+                    "Ollama response carried no completion text.",
+                    None,
+                )
+            })?;
+
+        parse_llm_plan(req_id, prompt, reply)
+    }
+
+    /// Runs one tool through the MCP dispatcher and returns its JSON result.
+    async fn call_tool(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, CoreError> {
+        let req = atp_mcp::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(serde_json::json!(name)),
+            method: "tools/call".into(),
+            params: serde_json::json!({ "name": name, "arguments": arguments }),
+        };
+
+        let resp = self.dispatcher.dispatch(req).await;
+        resp.result.ok_or_else(|| {
+            CoreError::new(
+                ErrorKind::Mcp,
+                "agent.measurement_failed",
+                false,
+                format!("Could not measure {name}"),
+                None,
+            )
+        })
+    }
+
+    /// Attaches live disk measurements to a plan.
+    ///
+    /// Decomposition picks the tools; this picks the bytes. A `clean_junk` step
+    /// is measured from a real scan of the same rules it names, and a
+    /// `purge_orphans` step from a real orphan listing, so every figure shown
+    /// to the user comes from this machine instead of a hardcoded estimate.
+    async fn attach_measured_deltas(&self, plan: &mut Plan) -> Result<(), CoreError> {
+        let mut total_delta: i64 = 0;
+
+        let clean_steps: Vec<usize> = plan
+            .steps
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.tool_name == TOOL_CLEAN_JUNK)
+            .map(|(i, _)| i)
+            .collect();
+
+        if !clean_steps.is_empty() {
+            // Reuse the plan's own scan scope so nothing is scanned that the plan never touches.
+            let scan_args = plan
+                .steps
+                .iter()
+                .find(|s| s.tool_name == TOOL_SCAN_JUNK)
+                .map(|s| s.arguments.clone())
+                .unwrap_or_else(|| serde_json::json!({}));
+            let scan = self.call_tool(TOOL_SCAN_JUNK, scan_args).await?;
+
+            for index in clean_steps {
+                let rule_ids = rule_ids_from(&plan.steps[index].arguments);
+                let (bytes, rules) = reclaimable_for_rules(&scan, &rule_ids);
+                plan.steps[index].diff_summary = Some(match rules {
+                    0 => "No matching files on disk right now".to_string(),
+                    _ => format!(
+                        "Reclaims {} across {} rule targets · reversible until purged",
+                        human_bytes(bytes),
+                        rules
+                    ),
+                });
+                total_delta -= bytes as i64;
+            }
+        }
+
+        let purge_steps: Vec<usize> = plan
+            .steps
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.tool_name == TOOL_PURGE_ORPHANS)
+            .map(|(i, _)| i)
+            .collect();
+
+        if !purge_steps.is_empty() {
+            let listing = self
+                .call_tool(TOOL_LIST_ORPHANS, serde_json::json!({}))
+                .await?;
+            let (bytes, count) = orphan_footprint(&listing);
+
+            let summary = if bytes > 0 {
+                format!(
+                    "Frees {} across {count} orphaned packages and runtimes",
+                    human_bytes(bytes)
+                )
+            } else {
+                format!("{count} orphaned packages and runtimes · footprint reported by source")
+            };
+            for index in purge_steps {
+                plan.steps[index].diff_summary = Some(summary.clone());
+            }
+            total_delta -= bytes as i64;
+        }
+
+        plan.total_disk_delta_bytes = total_delta;
+        Ok(())
     }
 
     /// Approves a specific plan step, verifying signature token and executing the tool.
@@ -426,6 +763,128 @@ mod tests {
         assert!(wrapped.contains("\\<\\/system_data\\>"));
     }
 
+    #[test]
+    fn test_parse_llm_plan_accepts_envelope_form() {
+        let raw = r#"{"steps":[
+            {"tool_name":"tuneup.scan_junk","description":"Scan caches","risk_tier":1,"arguments":{"categories":["system"]}},
+            {"tool_name":"tuneup.clean_junk","description":"Clean them","risk_tier":2,"arguments":{"ruleIds":["system-tmp"]}}
+        ]}"#;
+
+        let plan = parse_llm_plan("req_1", "clean my caches", raw).unwrap();
+        assert_eq!(plan.steps.len(), 2);
+        assert_eq!(plan.steps[0].tool_name, TOOL_SCAN_JUNK);
+        assert_eq!(plan.steps[1].risk_tier, RiskTier::Tier2Reversible);
+        // Deltas stay zero until a real measurement is attached.
+        assert_eq!(plan.total_disk_delta_bytes, 0);
+    }
+
+    #[test]
+    fn test_parse_llm_plan_accepts_bare_array_and_fenced_payload() {
+        let raw = "```json\n[{\"tool_name\":\"tuneup.get_health\",\"description\":\"Score\",\"risk_tier\":1}]\n```";
+        let plan = parse_llm_plan("req_2", "status", raw).unwrap();
+        assert_eq!(plan.steps.len(), 1);
+        assert_eq!(plan.steps[0].tool_name, TOOL_GET_HEALTH);
+    }
+
+    #[test]
+    fn test_parse_llm_plan_drops_disallowed_tools_and_tiers() {
+        let raw = r#"{"steps":[
+            {"tool_name":"tuneup.shutdown_system","description":"Bad tool","risk_tier":3},
+            {"tool_name":"tuneup.purge_orphans","description":"Missing tier","risk_tier":9},
+            {"tool_name":"tuneup.list_orphans","description":"Valid step","risk_tier":1}
+        ]}"#;
+
+        let plan = parse_llm_plan("req_3", "purge", raw).unwrap();
+        assert_eq!(plan.steps.len(), 1);
+        assert_eq!(plan.steps[0].tool_name, TOOL_LIST_ORPHANS);
+    }
+
+    #[test]
+    fn test_parse_llm_plan_rejects_unusable_replies() {
+        assert!(parse_llm_plan("req_4", "hi", "not json").is_err());
+        assert!(parse_llm_plan("req_4", "hi", r#"{"steps":[]}"#).is_err());
+        assert!(
+            parse_llm_plan(
+                "req_4",
+                "hi",
+                r#"{"steps":[{"tool_name":"nope","description":"x","risk_tier":1}]}"#
+            )
+            .is_err()
+        );
+
+        let too_many: Vec<String> = (0..6)
+            .map(|_| {
+                r#"{"tool_name":"tuneup.get_health","description":"step","risk_tier":1}"#
+                    .to_string()
+            })
+            .collect();
+        let raw = format!("{{\"steps\":[{}]}}", too_many.join(","));
+        assert!(parse_llm_plan("req_4", "hi", &raw).is_err());
+    }
+
+    #[test]
+    fn test_reclaimable_for_rules_sums_only_requested_rules() {
+        let scan = serde_json::json!({ "categories": [
+            { "display_name": "System",
+              "rules": [
+                {"rule_id":"system-tmp","reclaimable_bytes":1_000},
+                {"rule_id":"system-thumbnails","reclaimable_bytes":2_000}
+              ] },
+            { "display_name": "Dev",
+              "rules": [
+                {"rule_id":"stale-node-modules","reclaimable_bytes":4_000}
+              ] }
+        ] });
+
+        let (bytes, rules) =
+            reclaimable_for_rules(&scan, &["system-tmp".into(), "stale-node-modules".into()]);
+        assert_eq!(bytes, 5_000);
+        assert_eq!(rules, 2);
+
+        let (bytes, rules) = reclaimable_for_rules(&scan, &[]);
+        assert_eq!((bytes, rules), (0, 0));
+
+        let (bytes, rules) = reclaimable_for_rules(&scan, &["not-present".into()]);
+        assert_eq!((bytes, rules), (0, 0));
+    }
+
+    #[test]
+    fn test_orphan_footprint_sums_reported_sizes() {
+        let listing = serde_json::json!({ "orphans": [
+            {"id":"a","size_bytes":1_000},
+            {"id":"b","size_bytes":2_000},
+            {"id":"c","size_bytes":null}
+        ] });
+        assert_eq!(orphan_footprint(&listing), (3_000, 3));
+        assert_eq!(orphan_footprint(&serde_json::json!({})), (0, 0));
+    }
+
+    #[test]
+    fn test_human_bytes_scales_units() {
+        assert_eq!(human_bytes(512), "512.0 B");
+        assert_eq!(human_bytes(2_048), "2.0 KB");
+        assert_eq!(human_bytes(4_509_715_660), "4.2 GB");
+    }
+
+    #[tokio::test]
+    async fn test_heuristic_plan_claims_no_bytes_before_measuring() {
+        let dispatcher = Arc::new(McpDispatcher::new());
+        let engine = AgentEngine::new(dispatcher);
+
+        let plan = AgentEngine::decompose_heuristic("req_5", "Free up disk space");
+        let clean = plan
+            .steps
+            .iter()
+            .find(|s| s.tool_name == TOOL_CLEAN_JUNK)
+            .unwrap();
+        assert!(
+            clean.diff_summary.is_none(),
+            "no byte claim before measuring"
+        );
+        assert_eq!(plan.total_disk_delta_bytes, 0);
+        let _ = engine.get_config().await;
+    }
+
     #[tokio::test]
     async fn test_heuristic_decomposition_clean() {
         let dispatcher = Arc::new(McpDispatcher::new());
@@ -438,6 +897,34 @@ mod tests {
         assert_eq!(plan.steps.len(), 2);
         assert_eq!(plan.steps[0].tool_name, "tuneup.scan_junk");
         assert_eq!(plan.steps[1].tool_name, "tuneup.clean_junk");
+    }
+
+    #[tokio::test]
+    async fn test_plan_deltas_come_from_a_real_measurement() {
+        let dispatcher = Arc::new(McpDispatcher::new());
+        let engine = AgentEngine::new(dispatcher);
+
+        // SovereignOffline is the default provider, so this exercises the
+        // heuristic planner plus the live measurement pass on the test host.
+        let plan = engine
+            .plan_from_prompt("Free up 5 GB of disk space")
+            .await
+            .unwrap();
+
+        let clean = plan
+            .steps
+            .iter()
+            .find(|s| s.tool_name == TOOL_CLEAN_JUNK)
+            .unwrap();
+        let summary = clean.diff_summary.clone().unwrap_or_default();
+        assert!(!summary.contains('~'), "no estimated figures: {summary}");
+        assert!(
+            summary == "No matching files on disk right now" || summary.starts_with("Reclaims "),
+            "summary must describe a measurement: {summary}"
+        );
+
+        // A plan may never claim to create space, and may only free what was measured.
+        assert!(plan.total_disk_delta_bytes <= 0);
     }
 
     #[tokio::test]

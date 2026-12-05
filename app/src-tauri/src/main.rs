@@ -2,6 +2,7 @@
 
 mod agent;
 mod commands;
+mod signals;
 
 use agent::AgentEngine;
 use atp_mcp::{
@@ -69,6 +70,7 @@ fn main() {
         .manage(monitor)
         .manage(agent_engine)
         .manage(voice_session)
+        .manage(signals::HealthSignals::new())
         .setup(move |app| {
             let monitor_sampling = monitor_for_setup.clone();
             tauri::async_runtime::spawn(async move {

@@ -1,4 +1,5 @@
 use crate::agent::{AgentConfig, AgentEngine};
+use crate::signals::HealthSignals;
 use atp_cleaner::{
     CleanExecutionOutput, CleanerExecutor, ParallelScanner, RuleEngine, ScanSummary,
 };
@@ -20,8 +21,11 @@ use std::sync::Arc;
 use tauri::{State, command};
 
 #[command]
-pub async fn cleaner_scan(categories: Option<Vec<String>>) -> Result<ScanSummary, String> {
-    tokio::task::spawn_blocking(move || {
+pub async fn cleaner_scan(
+    categories: Option<Vec<String>>,
+    signals: State<'_, HealthSignals>,
+) -> Result<ScanSummary, String> {
+    let summary = tokio::task::spawn_blocking(move || -> Result<ScanSummary, String> {
         let engine = RuleEngine::discover_and_load().map_err(|e| e.to_string())?;
         let rules: Vec<_> = if let Some(cats) = categories {
             engine
@@ -44,14 +48,19 @@ pub async fn cleaner_scan(categories: Option<Vec<String>>) -> Result<ScanSummary
         Ok(summary)
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+
+    // Publish the real measurement so the health score scores this host, not a placeholder.
+    signals.record_reclaimable_bytes(summary.total_reclaimable_bytes);
+    Ok(summary)
 }
 
 #[command]
 pub async fn cleaner_execute_clean(
     selected_rule_ids: Vec<String>,
+    signals: State<'_, HealthSignals>,
 ) -> Result<CleanExecutionOutput, String> {
-    tokio::task::spawn_blocking(move || {
+    let output = tokio::task::spawn_blocking(move || -> Result<CleanExecutionOutput, String> {
         let engine = RuleEngine::discover_and_load().map_err(|e| e.to_string())?;
         let q_store = QuarantineStore::default_store();
         let audit_store = AuditStore::default_store().map_err(|e| e.to_string())?;
@@ -60,7 +69,10 @@ pub async fn cleaner_execute_clean(
             .map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    // The disk changed, so the cached reclaimable figure is stale.
+    signals.invalidate_reclaimable_bytes();
+    Ok(output)
 }
 
 #[command]
@@ -156,25 +168,42 @@ pub async fn telemetry_get_history(
 }
 
 #[command]
-pub async fn health_get_score(monitor: State<'_, TelemetryMonitor>) -> Result<HealthScore, String> {
+pub async fn health_get_score(
+    monitor: State<'_, TelemetryMonitor>,
+    signals: State<'_, HealthSignals>,
+) -> Result<HealthScore, String> {
     let snapshot = monitor.get_latest().await;
-    let disk_pct = if snapshot.disk.total_bytes > 0 {
+    let (pending_updates, reclaimable_bytes) = live_health_inputs(&signals).await;
+    Ok(HealthScore::calculate(
+        disk_used_percent(&snapshot),
+        memory_used_percent(&snapshot),
+        snapshot.cpu.temperature_celsius,
+        pending_updates,
+        reclaimable_bytes,
+    ))
+}
+
+fn disk_used_percent(snapshot: &TelemetrySnapshot) -> f32 {
+    if snapshot.disk.total_bytes > 0 {
         (snapshot.disk.used_bytes as f32 / snapshot.disk.total_bytes as f32) * 100.0
     } else {
         0.0
-    };
-    let mem_pct = if snapshot.memory.total_bytes > 0 {
+    }
+}
+
+fn memory_used_percent(snapshot: &TelemetrySnapshot) -> f32 {
+    if snapshot.memory.total_bytes > 0 {
         (snapshot.memory.used_bytes as f32 / snapshot.memory.total_bytes as f32) * 100.0
     } else {
         0.0
-    };
-    Ok(HealthScore::calculate(
-        disk_pct,
-        mem_pct,
-        snapshot.cpu.temperature_celsius,
-        0,
-        0,
-    ))
+    }
+}
+
+/// Refreshes any stale measurement and returns the live (updates, reclaimable bytes).
+async fn live_health_inputs(signals: &HealthSignals) -> (usize, u64) {
+    signals.refresh_stale().await;
+    let (reclaimable_bytes, pending_updates) = signals.snapshot();
+    (pending_updates, reclaimable_bytes)
 }
 
 // ======================== Package Management Commands ========================
@@ -191,9 +220,16 @@ pub async fn pkg_list_installed(
 }
 
 #[command]
-pub async fn pkg_check_updates() -> Result<Vec<PackageUpdate>, String> {
+pub async fn pkg_check_updates(
+    signals: State<'_, HealthSignals>,
+) -> Result<Vec<PackageUpdate>, String> {
     let manager = PackageManagerManager::new();
-    manager.check_all_updates().await.map_err(|e| e.to_string())
+    let updates = manager
+        .check_all_updates()
+        .await
+        .map_err(|e| e.to_string())?;
+    signals.record_pending_updates(updates.len());
+    Ok(updates)
 }
 
 #[command]
@@ -358,19 +394,17 @@ pub async fn agent_update_config(
 #[command]
 pub async fn diagnostic_run_analysis(
     monitor: State<'_, TelemetryMonitor>,
+    signals: State<'_, HealthSignals>,
 ) -> Result<DiagnosticReport, String> {
     let snapshot = monitor.get_latest().await;
-    let disk_pct = if snapshot.disk.total_bytes > 0 {
-        (snapshot.disk.used_bytes as f32 / snapshot.disk.total_bytes as f32) * 100.0
-    } else {
-        0.0
-    };
-    let mem_pct = if snapshot.memory.total_bytes > 0 {
-        (snapshot.memory.used_bytes as f32 / snapshot.memory.total_bytes as f32) * 100.0
-    } else {
-        0.0
-    };
-    let health = HealthScore::calculate(disk_pct, mem_pct, snapshot.cpu.temperature_celsius, 0, 0);
+    let (pending_updates, reclaimable_bytes) = live_health_inputs(&signals).await;
+    let health = HealthScore::calculate(
+        disk_used_percent(&snapshot),
+        memory_used_percent(&snapshot),
+        snapshot.cpu.temperature_celsius,
+        pending_updates,
+        reclaimable_bytes,
+    );
 
     // Fetch top processes to correlate potential runaway hogs
     let procs = ProcessManager::list_processes("cpu")
@@ -390,6 +424,7 @@ pub async fn diagnostic_run_analysis(
 pub async fn diagnostic_apply_fix(
     action_type: String,
     target: Option<String>,
+    signals: State<'_, HealthSignals>,
 ) -> Result<String, String> {
     match action_type.as_str() {
         "kill_process" => {
@@ -413,6 +448,7 @@ pub async fn diagnostic_apply_fix(
             let res =
                 CleanerExecutor::execute_clean(&rule_ids, engine.rules(), &q_store, &audit_store)
                     .map_err(|e| e.to_string())?;
+            signals.invalidate_reclaimable_bytes();
             Ok(format!(
                 "Cleaned and quarantined {} files ({:.2} MB freed)",
                 res.files_count,

@@ -577,29 +577,38 @@ impl McpDispatcher {
     async fn tool_list_orphans(&self) -> Result<serde_json::Value, CoreError> {
         let mut orphans = Vec::new();
 
-        if let Ok(output) = tokio::process::Command::new("flatpak")
-            .args([
-                "list",
-                "--runtime",
-                "--columns=application,name,version,size",
-            ])
-            .output()
-            .await
-        {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                for line in stdout.lines() {
-                    let parts: Vec<&str> = line.split('\t').collect();
-                    if !parts.is_empty() && !parts[0].trim().is_empty() {
-                        orphans.push(serde_json::json!({
-                            "id": parts[0].trim(),
-                            "name": parts.get(1).map(|s| s.trim()).unwrap_or(""),
-                            "backend": "flatpak",
-                            "reason": "Unreferenced runtime",
-                        }));
-                    }
+        // Flatpak reports runtime footprints in its `size` column; when the
+        // installed flatpak build is too old to support it, fall back to the
+        // legacy column set so the listing still succeeds without sizes.
+        const COLUMNS: [&str; 2] = ["application,name,version,size", "application,name,version"];
+
+        for columns in COLUMNS {
+            let Ok(output) = tokio::process::Command::new("flatpak")
+                .args(["list", "--runtime", &format!("--columns={columns}")])
+                .output()
+                .await
+            else {
+                continue;
+            };
+            if !output.status.success() {
+                continue;
+            }
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for line in stdout.lines() {
+                let parts: Vec<&str> = line.split('\t').collect();
+                if !parts.is_empty() && !parts[0].trim().is_empty() {
+                    let size_bytes = parts.get(3).and_then(|s| parse_size_bytes(s));
+                    orphans.push(serde_json::json!({
+                        "id": parts[0].trim(),
+                        "name": parts.get(1).map(|s| s.trim()).unwrap_or(""),
+                        "backend": "flatpak",
+                        "reason": "Unreferenced runtime",
+                        "size_bytes": size_bytes,
+                    }));
                 }
             }
+            break;
         }
 
         Ok(serde_json::json!({
@@ -649,6 +658,22 @@ impl McpDispatcher {
             "backend": backend,
         }))
     }
+}
+
+/// Parses a human-readable size such as `"1.2 GB"` or `"850.1 MB"` into bytes.
+/// Flatpak prints suffix-less or unsuffixed values as `None`, so callers can
+/// distinguish "unknown" from "zero".
+pub fn parse_size_bytes(raw: &str) -> Option<u64> {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    let value: f64 = parts.first()?.replace(',', ".").parse().ok()?;
+    let multiplier = match parts.get(1).map(|u| u.to_ascii_uppercase()).as_deref() {
+        Some("B" | "BYTES") => 1.0,
+        Some("KB" | "KIB") => 1024.0,
+        Some("MB" | "MIB") => 1024.0 * 1024.0,
+        Some("GB" | "GIB") => 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((value * multiplier) as u64)
 }
 
 #[cfg(test)]
@@ -820,5 +845,20 @@ mod tests {
                 .await;
             assert!(res.is_err(), "pid {bad} must be rejected");
         }
+    }
+
+    #[test]
+    fn test_parse_size_bytes_known_units() {
+        assert_eq!(parse_size_bytes("1.5 GB"), Some(1_610_612_736));
+        assert_eq!(parse_size_bytes("512 MB"), Some(536_870_912));
+        assert_eq!(parse_size_bytes("2048 kB"), Some(2_097_152));
+        assert_eq!(parse_size_bytes("700 B"), Some(700));
+    }
+
+    #[test]
+    fn test_parse_size_bytes_rejects_unusable_values() {
+        assert_eq!(parse_size_bytes(""), None);
+        assert_eq!(parse_size_bytes("unknown"), None);
+        assert_eq!(parse_size_bytes("1.2 TB"), None);
     }
 }
