@@ -539,6 +539,53 @@ pub async fn dupe_scan(roots: Vec<String>) -> Result<DuplicateReport, String> {
     .map_err(|e| e.to_string())
 }
 
+/// One second of observed frame pacing, reported by the webview.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PerfSample {
+    /// Unix seconds, so an external reader can window the samples.
+    pub t: i64,
+    /// Frames presented during that second.
+    pub fps: f64,
+}
+
+/// True when the app runs in frame-measurement mode (`ATP_FRAME_PROBE=1`).
+///
+/// The frame probe defaults to off: an rAF loop wakes the compositor every
+/// frame, so an always-on counter would itself break the <1.0% idle CPU
+/// requirement it is there to verify.
+#[command]
+pub fn frame_probe_enabled() -> bool {
+    std::env::var_os("ATP_FRAME_PROBE").is_some_and(|v| v != "0")
+}
+
+/// Where frame pacing is persisted for `scripts/perf-verify.sh`.
+pub fn perf_state_path() -> std::path::PathBuf {
+    let base = std::env::var("XDG_STATE_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+            std::path::PathBuf::from(home).join(".local/state")
+        });
+    base.join("agentic-tuneup-pro").join("perf.json")
+}
+
+/// Stores the frame samples the webview observed.
+#[command]
+pub async fn perf_report_frame_pacing(samples: Vec<PerfSample>) -> Result<(), String> {
+    let path = perf_state_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let payload = serde_json::json!({ "source": "raf", "samples": samples });
+    tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+        serde_json::to_writer_pretty(file, &payload).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
 #[command]
 pub fn security_audit() -> Result<SecurityReport, String> {
     Ok(SecurityAuditor::new().audit())

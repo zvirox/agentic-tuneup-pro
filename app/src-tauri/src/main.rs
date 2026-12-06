@@ -126,6 +126,8 @@ fn main() {
             commands::service_control,
             commands::autostart_list,
             commands::autostart_toggle,
+            commands::frame_probe_enabled,
+            commands::perf_report_frame_pacing,
             commands::dupe_scan,
             commands::security_audit,
             commands::startup_analyze,
