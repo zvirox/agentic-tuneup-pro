@@ -13,6 +13,7 @@ const TOOL_RESTORE_QUARANTINE: &str = "tuneup.restore_quarantine";
 const TOOL_LIST_ORPHANS: &str = "tuneup.list_orphans";
 const TOOL_PURGE_ORPHANS: &str = "tuneup.purge_orphans";
 const TOOL_LIST_PROCESSES: &str = "tuneup.list_processes";
+const TOOL_KILL_PROCESS: &str = "tuneup.kill_process";
 const TOOL_GET_AUDIT_LOG: &str = "tuneup.get_audit_log";
 
 /// Tools an LLM planner may emit. Anything outside this list is dropped so a
@@ -25,6 +26,7 @@ const LLM_ALLOWED_TOOLS: &[&str] = &[
     TOOL_LIST_ORPHANS,
     TOOL_PURGE_ORPHANS,
     TOOL_LIST_PROCESSES,
+    TOOL_KILL_PROCESS,
     TOOL_GET_AUDIT_LOG,
 ];
 const MAX_LLM_STEPS: usize = 5;
@@ -93,12 +95,25 @@ pub struct AgentConfig {
     pub api_key: Option<String>,
 }
 
+impl AgentConfig {
+    /// The model name each provider defaults to, so switching provider in the
+    /// drawer does not leave another provider's model id behind.
+    pub fn default_model(provider: LlmProviderKind) -> &'static str {
+        match provider {
+            LlmProviderKind::SovereignOffline => "offline-planner",
+            LlmProviderKind::Ollama => "llama3.1:latest",
+            LlmProviderKind::Claude => "claude-sonnet-4-5",
+            LlmProviderKind::OpenAi => "gpt-4o-mini",
+        }
+    }
+}
+
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
             provider: LlmProviderKind::SovereignOffline,
             endpoint: Some("http://localhost:11434".into()),
-            model: "llama3.1:latest".into(),
+            model: Self::default_model(LlmProviderKind::SovereignOffline).into(),
             api_key: None,
         }
     }
@@ -467,9 +482,309 @@ impl AgentEngine {
                 }
             },
             LlmProviderKind::Claude | LlmProviderKind::OpenAi => {
-                Self::decompose_heuristic(req_id, prompt)
+                match self.decompose_with_cloud_provider(req_id, prompt).await {
+                    Ok(plan) => plan,
+                    Err(e) => {
+                        eprintln!(
+                            "[ATP] {} planning failed, using offline planner: {e}",
+                            match self.config.read().await.provider {
+                                LlmProviderKind::Claude => "Claude",
+                                _ => "OpenAI",
+                            }
+                        );
+                        Self::decompose_heuristic(req_id, prompt)
+                    }
+                }
             }
         }
+    }
+
+    /// Asks Anthropic Claude or OpenAI for a Task Sheet, using their native
+    /// tool-calling so the reply arrives as validated tool calls rather than
+    /// prose that has to be guessed at.
+    async fn decompose_with_cloud_provider(
+        &self,
+        req_id: &str,
+        prompt: &str,
+    ) -> Result<Plan, CoreError> {
+        let (provider, model) = {
+            let cfg = self.config.read().await;
+            (cfg.provider, cfg.model.clone())
+        };
+
+        // The key never travels through the frontend; it comes from the OS keyring.
+        let api_key = crate::secrets::read_api_key(provider_key_id(provider))
+            .map_err(|e| CoreError::new(e.kind, e.code, e.retryable, e.user_message, e.details))?
+            .ok_or_else(|| {
+                CoreError::new(
+                    ErrorKind::Ipc,
+                    "agent.missing_api_key",
+                    false,
+                    "No API key is stored for this provider. Add one in the agent settings; it goes to the Linux Secret Service, not to disk.",
+                    None,
+                )
+            })?;
+
+        let allowed = LLM_ALLOWED_TOOLS.join(", ");
+        let system_prompt = format!(
+            "You are Agentic Tuneup Pro, a safety-first Linux system cleaner. \
+             Given a user request, produce a plan of at most {MAX_LLM_STEPS} steps using only \
+             these tools: {allowed}. risk_tier is 1 for read-only, 2 for reversible, \
+             3 for destructive. Never target credential files, SSH or GPG keys, or OS \
+             directories — the app refuses them anyway."
+        );
+
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+            .map_err(|e| {
+                CoreError::new(
+                    ErrorKind::Ipc,
+                    "agent.client_init_failed",
+                    false,
+                    e.to_string(),
+                    None,
+                )
+            })?;
+
+        let raw = match provider {
+            LlmProviderKind::Claude => {
+                Self::call_claude(&client, &api_key, &model, &system_prompt, prompt).await?
+            }
+            LlmProviderKind::OpenAi => {
+                Self::call_openai(&client, &api_key, &model, &system_prompt, prompt).await?
+            }
+            _ => unreachable!("only Claude and OpenAI reach here"),
+        };
+
+        parse_llm_plan(req_id, prompt, &raw)
+            .map(|mut plan| {
+                plan.plan_id = format!("{req_id}_{}", provider_key_id(provider));
+                plan
+            })
+            .map_err(|e| CoreError::new(e.kind, e.code, e.retryable, e.user_message, e.details))
+    }
+
+    /// Anthropic Messages API with a tool-use turn, returning the concatenated
+    /// JSON of the tool calls the model made.
+    async fn call_claude(
+        client: &reqwest::Client,
+        api_key: &str,
+        model: &str,
+        system_prompt: &str,
+        prompt: &str,
+    ) -> Result<String, CoreError> {
+        let body = serde_json::json!({
+            "model": model,
+            "max_tokens": 1024,
+            "system": system_prompt,
+            "tools": Self::tool_schemas(),
+            "tool_choice": { "type": "auto" },
+            "messages": [{ "role": "user", "content": prompt }]
+        });
+
+        let res = client
+            .post("https://api.anthropic.com/v1/messages")
+            .header("x-api-key", api_key)
+            .header("anthropic-version", "2023-06-01")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| {
+                CoreError::new(
+                    ErrorKind::Ipc,
+                    "agent.claude_unreachable",
+                    true,
+                    format!("Anthropic unreachable: {e}"),
+                    None,
+                )
+            })?;
+
+        if !res.status().is_success() {
+            let status = res.status();
+            let text = res.text().await.unwrap_or_default();
+            return Err(CoreError::new(
+                ErrorKind::Ipc,
+                "agent.claude_error",
+                true,
+                format!("Anthropic returned {status}: {text}"),
+                None,
+            ));
+        }
+
+        let json: serde_json::Value = res.json().await.map_err(|e| {
+            CoreError::new(
+                ErrorKind::Ipc,
+                "agent.claude_bad_payload",
+                true,
+                format!("Anthropic returned an unreadable payload: {e}"),
+                None,
+            )
+        })?;
+
+        // Collect the tool_use blocks into the envelope shape the parser expects.
+        let steps: Vec<serde_json::Value> = json
+            .get("content")
+            .and_then(|c| c.as_array())
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_use"))
+                    .map(|b| {
+                        serde_json::json!({
+                            "tool_name": b.get("name"),
+                            "description": format!("{} (Claude tool call)", b.get("name").and_then(|n| n.as_str()).unwrap_or("")),
+                            "risk_tier": Self::risk_for_tool(b.get("name").and_then(|n| n.as_str()).unwrap_or("")),
+                            "arguments": b.get("input").cloned().unwrap_or(serde_json::json!({})),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok(serde_json::json!({ "steps": steps }).to_string())
+    }
+
+    /// OpenAI Chat Completions API with a function-calling turn.
+    async fn call_openai(
+        client: &reqwest::Client,
+        api_key: &str,
+        model: &str,
+        system_prompt: &str,
+        prompt: &str,
+    ) -> Result<String, CoreError> {
+        let body = serde_json::json!({
+            "model": model,
+            "max_completion_tokens": 1024,
+            "messages": [
+                { "role": "system", "content": system_prompt },
+                { "role": "user", "content": prompt }
+            ],
+            "tools": Self::tool_schemas_openai(),
+            "tool_choice": "auto"
+        });
+
+        let res = client
+            .post("https://api.openai.com/v1/chat/completions")
+            .bearer_auth(api_key)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| {
+                CoreError::new(
+                    ErrorKind::Ipc,
+                    "agent.openai_unreachable",
+                    true,
+                    format!("OpenAI unreachable: {e}"),
+                    None,
+                )
+            })?;
+
+        if !res.status().is_success() {
+            let status = res.status();
+            let text = res.text().await.unwrap_or_default();
+            return Err(CoreError::new(
+                ErrorKind::Ipc,
+                "agent.openai_error",
+                true,
+                format!("OpenAI returned {status}: {text}"),
+                None,
+            ));
+        }
+
+        let json: serde_json::Value = res.json().await.map_err(|e| {
+            CoreError::new(
+                ErrorKind::Ipc,
+                "agent.openai_bad_payload",
+                true,
+                format!("OpenAI returned an unreadable payload: {e}"),
+                None,
+            )
+        })?;
+
+        let steps: Vec<serde_json::Value> = json
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .and_then(|c| c.first())
+            .and_then(|c| c.get("message"))
+            .and_then(|m| m.get("tool_calls"))
+            .and_then(|t| t.as_array())
+            .map(|calls| {
+                calls
+                    .iter()
+                    .map(|call| {
+                        let name = call
+                            .get("function")
+                            .and_then(|f| f.get("name"))
+                            .and_then(|n| n.as_str())
+                            .unwrap_or("");
+                        let args = call
+                            .get("function")
+                            .and_then(|f| f.get("arguments"))
+                            .and_then(|a| a.as_str())
+                            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                            .unwrap_or(serde_json::json!({}));
+                        serde_json::json!({
+                            "tool_name": name,
+                            "description": format!("{name} (OpenAI tool call)"),
+                            "risk_tier": Self::risk_for_tool(name),
+                            "arguments": args,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok(serde_json::json!({ "steps": steps }).to_string())
+    }
+
+    /// The canonical tier for each tool, so a model cannot lower a step's tier
+    /// by claiming it is read-only.
+    fn risk_for_tool(name: &str) -> u8 {
+        match name {
+            "tuneup.clean_junk" | "tuneup.restore_quarantine" | "tuneup.disable_startup" => 2,
+            "tuneup.remove_packages"
+            | "tuneup.purge_orphans"
+            | "tuneup.kill_process"
+            | "tuneup.purge_quarantine" => 3,
+            _ => 1,
+        }
+    }
+
+    /// Tool schemas in Anthropic's shape.
+    fn tool_schemas() -> serde_json::Value {
+        serde_json::json!([
+            { "name": "tuneup.get_health", "description": "Read the system health score and telemetry summary", "input_schema": { "type": "object", "properties": {} } },
+            { "name": "tuneup.scan_junk", "description": "Scan for reclaimable junk by category", "input_schema": { "type": "object", "properties": { "categories": { "type": "array", "items": { "type": "string" } } } } },
+            { "name": "tuneup.clean_junk", "description": "Move matched rules into the reversible quarantine store", "input_schema": { "type": "object", "properties": { "ruleIds": { "type": "array", "items": { "type": "string" } } } } },
+            { "name": "tuneup.restore_quarantine", "description": "Restore a quarantine session to its original paths", "input_schema": { "type": "object", "properties": { "sessionId": { "type": "string" } } } },
+            { "name": "tuneup.list_orphans", "description": "List orphaned dependencies and unused runtimes", "input_schema": { "type": "object", "properties": {} } },
+            { "name": "tuneup.purge_orphans", "description": "Purge orphaned dependencies (destructive)", "input_schema": { "type": "object", "properties": { "backend": { "type": "string" } } } },
+            { "name": "tuneup.list_processes", "description": "List running processes by resource use", "input_schema": { "type": "object", "properties": { "sortBy": { "type": "string" }, "limit": { "type": "integer" } } } },
+            { "name": "tuneup.kill_process", "description": "Terminate a process or process tree (destructive)", "input_schema": { "type": "object", "properties": { "pid": { "type": "integer" } } } },
+            { "name": "tuneup.get_audit_log", "description": "Read recent entries from the audit trail", "input_schema": { "type": "object", "properties": { "limit": { "type": "integer" } } } }
+        ])
+    }
+
+    /// The same tools in OpenAI's function-calling shape.
+    fn tool_schemas_openai() -> serde_json::Value {
+        serde_json::json!(
+            Self::tool_schemas()
+                .as_array()
+                .unwrap_or(&Vec::new())
+                .iter()
+                .map(|t| {
+                    serde_json::json!({
+                        "type": "function",
+                        "function": {
+                            "name": t.get("name"),
+                            "description": t.get("description"),
+                            "parameters": t.get("input_schema")
+                        }
+                    })
+                })
+                .collect::<Vec<_>>()
+        )
     }
 
     /// Interacts with local Ollama service to obtain natural-language decomposition.
@@ -911,6 +1226,85 @@ impl AgentEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_cloud_tool_tiers_cannot_be_lowered_by_the_model() {
+        // Read-only tools.
+        for name in [
+            "tuneup.get_health",
+            "tuneup.scan_junk",
+            "tuneup.list_orphans",
+            "tuneup.list_processes",
+            "tuneup.get_audit_log",
+        ] {
+            assert_eq!(AgentEngine::risk_for_tool(name), 1, "{name}");
+        }
+
+        // Reversible mutations.
+        for name in ["tuneup.clean_junk", "tuneup.restore_quarantine"] {
+            assert_eq!(AgentEngine::risk_for_tool(name), 2, "{name}");
+        }
+
+        // Destructive: these must never be read as Tier 1 or 2 however the
+        // model labels them, because the approval gate depends on it.
+        for name in [
+            "tuneup.remove_packages",
+            "tuneup.purge_orphans",
+            "tuneup.kill_process",
+            "tuneup.purge_quarantine",
+        ] {
+            assert_eq!(AgentEngine::risk_for_tool(name), 3, "{name}");
+        }
+    }
+
+    #[test]
+    fn test_tool_schemas_cover_the_allowed_surface() {
+        let anthropic = AgentEngine::tool_schemas();
+        let listed = anthropic.as_array().expect("schema list");
+        assert_eq!(listed.len(), LLM_ALLOWED_TOOLS.len());
+
+        // Every advertised tool must be one the planner allows, so a model can
+        // never be offered a tool the parser would later drop.
+        for tool in listed {
+            let name = tool.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            assert!(LLM_ALLOWED_TOOLS.contains(&name), "{name} not allowed");
+        }
+
+        // OpenAI's shape wraps the same set.
+        let openai = AgentEngine::tool_schemas_openai();
+        let wrapped = openai.as_array().expect("wrapped list");
+        assert_eq!(wrapped.len(), listed.len());
+        for tool in wrapped {
+            assert!(tool.get("function").is_some(), "missing function wrapper");
+        }
+    }
+
+    #[test]
+    fn test_default_model_per_provider() {
+        assert_eq!(
+            AgentConfig::default_model(LlmProviderKind::Ollama),
+            "llama3.1:latest"
+        );
+        assert_eq!(
+            AgentConfig::default_model(LlmProviderKind::Claude),
+            "claude-sonnet-4-5"
+        );
+        assert_eq!(
+            AgentConfig::default_model(LlmProviderKind::OpenAi),
+            "gpt-4o-mini"
+        );
+        assert_eq!(
+            AgentConfig::default().model,
+            AgentConfig::default_model(LlmProviderKind::SovereignOffline)
+        );
+    }
+
+    #[test]
+    fn test_provider_key_ids_map_one_to_one() {
+        assert_eq!(provider_key_id(LlmProviderKind::Ollama), "ollama");
+        assert_eq!(provider_key_id(LlmProviderKind::Claude), "claude");
+        assert_eq!(provider_key_id(LlmProviderKind::OpenAi), "openai");
+    }
 
     #[test]
     fn test_system_data_wrapping_prevents_escape() {

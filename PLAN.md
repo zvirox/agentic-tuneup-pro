@@ -61,7 +61,7 @@
   - [x] Feed live scanned junk size and pending update count into `HealthScore::calculate` (new `HealthSignals` cache: 60 s junk TTL, 15 min updates TTL; written by `cleaner_scan`, `pkg_check_updates`, invalidated by cleans).
 
 - **D. Sovereign Agent & Audio Pipeline (`agent.rs`, `atp-voice`)**
-  - [ ] Implement structured tool-calling adapters for Ollama, Anthropic Claude, and OpenAI endpoints with step caps (`max_steps <= 5`).
+  - [x] Structured tool-calling adapters for Anthropic Claude and OpenAI (`decompose_with_cloud_provider`): native tool/function calling, the 5-step cap, tool whitelist, and a per-tool canonical tier so a model cannot lower a step's tier by labelling it read-only. Keys come from the Secret Service at call time; the model defaults per provider and the drawer now offers both.
   - [x] Store API keys securely in Linux Secret Service via `keyring` crate: `secrets.rs` writes the key on save, pulls it back at call time, redacts it from `get_config`, and never renders it to the UI.
   - [ ] Replace `atp-voice` dummy buffer simulation with real `cpal` + `whisper-rs` (`ggml-base.en`) capture and global push-to-talk hotkey (`ashpd`).
 
@@ -102,10 +102,10 @@
 ### P3 — Advanced Post-Hardening Features (Build After P0–P2 Green)
 
 - [ ] Interactive Disk Treemap (beyond Dashboard's category allocation bar)
-- [ ] Security & Privacy Audit (open ports, unconfined binaries, world-writable paths)
+- [x] Security & Privacy Audit (`atp-procs::security::SecurityAuditor`): reads `/proc/net/tcp{,6}` for non-loopback listeners and resolves the owning process by inode, finds AppImage binaries running from `~/Applications`, `~/.local/bin` or `~/Downloads`, and flags world-writable paths in the directories that hold executables or secrets. Every finding carries a concrete remediation. Parser verified against this host's real `/proc/net/tcp`.
 - [ ] Natural-Language Maintenance Scheduling
 - [x] Config-Leftover Finder for uninstalled packages (`ConfigLeftoverFinder`: scans `~/.config`, `~/.cache` and `~/.local/share` and reports candidates whose owning package is gone, with sizes; deliberately lists candidates rather than deleting)
-- [ ] Hard-link-aware SHA-256 Duplicate & Large-File Finder
+- [x] Hard-link-aware SHA-256 Duplicate & Large-File Finder (`atp-cleaner::dupes`): groups by size first so only plausible candidates are hashed, then groups by `(size, digest)`. Hard links are collapsed per `(dev, inode)` so N names for one inode no longer reads as an N× saving; the reported figure is exactly what removing the duplicates would free. Large files are reported beside the groups, symlinks are never followed, and protected paths are skipped.
 - [x] Startup Time Analysis (`systemd-analyze blame` / `StartupAnalyzer` in `atp-procs::startup`: firmware/loader/kernel/userspace phases and the ten costliest units, with duration parsing tested)
 - [ ] Update Changelog Intelligence & Redacted System Report Export
 

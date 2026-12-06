@@ -1,0 +1,105 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      background: #1c1c1c;
+      overflow: hidden;
+      font-family: "Inter", sans-serif;
+    }
+    /* The real app screen, right of centre, leaving clean negative space on
+       the left for the three labels. */
+    #shot {
+      position: absolute;
+      right: 72px;
+      top: 50%;
+      width: 1232px;
+      transform: translateY(-50%);
+      border-radius: 14px;
+      box-shadow: 0 12px 28px -6px rgba(0, 0, 0, 0.5);
+    }
+    /* Labels stacked in the free left column, mono like the app's figures. */
+    #labels {
+      position: absolute;
+      left: 120px;
+      top: 50%;
+      transform: translateY(-50%);
+      display: flex;
+      flex-direction: column;
+      gap: 34px;
+    }
+    .stat {
+      font-family: "JetBrains Mono", ui-monospace, monospace;
+      font-size: 28px;
+      font-weight: 400;
+      letter-spacing: 0.01em;
+      color: #b4b4b4;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      line-height: 1.3;
+    }
+    .stat b {
+      display: block;
+      color: #ffffff;
+      font-weight: 500;
+      font-size: 40px;
+      letter-spacing: -0.02em;
+      margin-bottom: 2px;
+    }
+  </style>
+  <div id="root" data-composition-id="scene2" data-width="1920" data-height="1080" data-layout-allow-overflow data-layout-allow-overlap>
+    <img
+      id="shot"
+      class="clip"
+      data-start="0"
+      data-duration="4"
+      data-track-index="0"
+      data-var-src="dashboardShot"
+      src="assets/screenshot-dashboard.png"
+      alt="Agentic Tuneup Pro dashboard: system health score, live telemetry, and reclaimable cache categories"
+    />
+    <div id="labels" class="clip" data-start="0" data-duration="4" data-track-index="1">
+      <div id="stat-a" class="stat" data-start="0.95" data-duration="3" data-track-index="2">
+        <b>97 / 100</b>
+        system health
+      </div>
+      <div id="stat-b" class="stat" data-start="1.48" data-duration="2.5" data-track-index="2">
+        <b>4.2 GB</b>
+        reclaimable
+      </div>
+      <div id="stat-c" class="stat" data-start="2.0" data-duration="2" data-track-index="2">
+        <b>1.0 Hz</b>
+        live telemetry
+      </div>
+    </div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+
+    // Entry is beat-locked to the 3.69s strong cue of the music bed.
+    tl.fromTo(
+      "#shot",
+      { opacity: 0, scale: 0.955 },
+      { opacity: 1, scale: 1, duration: 0.55, ease: "power2.out" },
+      0.1,
+    );
+
+    // Labels arrive on the beat grid (4.75 / 5.28 / 5.80 in music time, which is
+    // 1.05 / 1.58 / 2.10 here) and then hold as a full set, so all three stay
+    // readable instead of outrunning the beat spacing.
+    const labelStarts = [0.95, 1.48, 2.0];
+    ["#stat-a", "#stat-b", "#stat-c"].forEach((sel, i) => {
+      tl.fromTo(
+        sel,
+        { opacity: 0, y: 14 },
+        { opacity: 1, y: 0, duration: 0.28, ease: "power2.out" },
+        labelStarts[i],
+      );
+    });
+
+    // Everything leaves together on the clean wipe; no per-label exit.
+    tl.to(["#shot", "#labels"], { opacity: 0, duration: 0.42, ease: "power1.in" }, 3.5);
+
+    window.__timelines["scene2"] = tl;
+  </script>
+</template>

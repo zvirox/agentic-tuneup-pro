@@ -1,0 +1,83 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      background: #1c1c1c;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      font-family: "Inter", sans-serif;
+    }
+    #invariant {
+      color: #ffffff;
+      font-size: 66px;
+      font-weight: 400;
+      letter-spacing: -0.025em;
+      line-height: 1.1;
+      text-align: center;
+      white-space: nowrap;
+    }
+    #invariant em {
+      font-style: normal;
+      color: #22d3ee;
+    }
+    #mark {
+      margin-top: 46px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 14px;
+    }
+    #mark img {
+      width: 68px;
+      height: 68px;
+      border-radius: 14px;
+    }
+    #mark-name {
+      color: #b4b4b4;
+      font-size: 28px;
+      font-weight: 400;
+      letter-spacing: 0.01em;
+    }
+  </style>
+  <div id="root" data-composition-id="scene4" data-width="1920" data-height="1080">
+    <div id="invariant" class="clip" data-start="0.1" data-duration="3.4" data-track-index="0">
+      Zero un<em>quarantined</em> deletions.
+    </div>
+    <div id="mark" class="clip" data-start="0.95" data-duration="2.55" data-track-index="1">
+      <img
+        id="mark-logo"
+        src="assets/logo.png"
+        alt="Agentic Tuneup Pro logo"
+        data-var-src="logoImage"
+      />
+      <div id="mark-name">Agentic Tuneup Pro</div>
+    </div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+
+    // Laid in on the 14.22s strong cue in music time; here the scene starts at 0.
+    tl.fromTo(
+      "#invariant",
+      { opacity: 0, y: 16, filter: "blur(6px)" },
+      { opacity: 1, y: 0, filter: "blur(0px)", duration: 0.4, ease: "power2.out" },
+      0.1,
+    );
+
+    // The mark follows, once the line has settled and is fully readable.
+    tl.fromTo(
+      "#mark",
+      { opacity: 0, y: 14 },
+      { opacity: 1, y: 0, duration: 0.4, ease: "power2.out" },
+      0.95,
+    );
+
+    // Fade to black under the logo, as the bed fades out.
+    tl.to(["#invariant", "#mark"], { opacity: 0, duration: 0.55, ease: "power1.in" }, 2.85);
+
+    window.__timelines["scene4"] = tl;
+  </script>
+</template>

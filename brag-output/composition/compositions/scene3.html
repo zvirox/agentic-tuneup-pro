@@ -1,0 +1,239 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      background: #1c1c1c;
+      overflow: hidden;
+      font-family: "Inter", sans-serif;
+    }
+    /* Real cleaner screen, right two-thirds. */
+    #shot {
+      position: absolute;
+      right: -60px;
+      top: 50%;
+      width: 1280px;
+      transform: translateY(-50%);
+      border-radius: 14px;
+      box-shadow: 0 12px 28px -6px rgba(0, 0, 0, 0.5);
+    }
+    /* Quarantine vault panel: the app's own raised surface and hairline. */
+    #vault {
+      position: absolute;
+      left: 96px;
+      top: 50%;
+      transform: translateY(-50%);
+      width: 560px;
+      padding: 32px 34px 30px;
+      background: #292929;
+      border: 1px solid #363636;
+      border-radius: 14px;
+      box-shadow: 0 12px 28px -6px rgba(0, 0, 0, 0.5);
+      font-family: "Inter", sans-serif;
+    }
+    #vault-title {
+      font-size: 28px;
+      font-weight: 500;
+      color: #ffffff;
+      letter-spacing: -0.01em;
+      margin-bottom: 4px;
+    }
+    #vault-sub {
+      font-size: 28px;
+      font-weight: 400;
+      color: #b4b4b4;
+      margin-bottom: 22px;
+      line-height: 1.5;
+    }
+    .rule {
+      font-family: "JetBrains Mono", ui-monospace, monospace;
+      font-size: 15px;
+      color: #22d3ee;
+      letter-spacing: 0.01em;
+      line-height: 1.9;
+      font-variant-numeric: tabular-nums;
+    }
+    #vault-total {
+      font-family: "JetBrains Mono", ui-monospace, monospace;
+      font-size: 40px;
+      font-weight: 500;
+      color: #ffffff;
+      letter-spacing: -0.02em;
+      margin-top: 18px;
+      font-variant-numeric: tabular-nums;
+    }
+    #vault-unit {
+      font-family: "JetBrains Mono", ui-monospace, monospace;
+      font-size: 28px;
+      color: #b4b4b4;
+    }
+    /* The cyan block that travels from the button into the vault. */
+    #transfer {
+      position: absolute;
+      left: 596px;
+      top: 50%;
+      width: 92px;
+      height: 92px;
+      margin-top: -46px;
+      border-radius: 12px;
+      background: #06b6d4;
+      opacity: 0;
+    }
+    #undo-row {
+      position: absolute;
+      left: 96px;
+      top: calc(50% + 190px);
+      width: 560px;
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      font-family: "Inter", sans-serif;
+    }
+    #undo-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 12px 22px;
+      border-radius: 8px;
+      background: #06b6d4;
+      color: #1c1c1c;
+      font-size: 28px;
+      font-weight: 500;
+      letter-spacing: -0.01em;
+    }
+    #undo-id {
+      font-family: "JetBrains Mono", ui-monospace, monospace;
+      font-size: 14px;
+      color: #939393;
+      letter-spacing: 0.01em;
+    }
+  </style>
+  <div id="root" data-composition-id="scene3" data-layout-allow-overflow data-layout-allow-overlap data-width="1920" data-height="1080">
+    <img
+      id="shot"
+      class="clip"
+      data-start="0"
+      data-duration="5.5"
+      data-track-index="0"
+      data-var-src="cleanerShot"
+      src="assets/screenshot-cleaner.png"
+      alt="Agentic Tuneup Pro cleaner: four cache categories selected, 46.87 GB ready to move to quarantine"
+    />
+    <div id="vault" class="clip" data-start="0.1" data-duration="5.3" data-track-index="1">
+      <div id="vault-title">Quarantine vault</div>
+      <div id="vault-sub">Staged, not deleted.<br />Restorable until purged.</div>
+      <div id="vault-rules" class="rule" data-layout-ignore>
+        app-caches · browsers · dev-artifacts<br />
+        package-caches
+      </div>
+      <div id="vault-total">0.00 <span id="vault-unit">GB</span></div>
+    </div>
+    <div id="transfer" class="clip" data-start="1.25" data-duration="1.1" data-track-index="2"></div>
+    <div id="undo-row" class="clip" data-start="3.9" data-duration="1.5" data-track-index="3">
+      <span id="undo-btn">Undo</span>
+      <span id="undo-id" data-layout-ignore>q_2026_1206_a4f1</span>
+    </div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+
+    // Vault builds in first — it is where the mass is going, so it exists before
+    // the press, not after.
+    tl.fromTo(
+      "#vault",
+      { opacity: 0, y: 26, x: -14 },
+      { opacity: 1, y: 0, x: 0, duration: 0.45, ease: "power2.out" },
+      0.1,
+    );
+    tl.fromTo(
+      "#shot",
+      { opacity: 0 },
+      { opacity: 1, duration: 0.4, ease: "power1.out" },
+      0.05,
+    );
+
+    // Muted pulse: a state change, not decoration.
+    const pulse = { v: 0 };
+    tl.to(
+      pulse,
+      {
+        v: 1,
+        duration: 0.5,
+        ease: "power1.inOut",
+        onUpdate: () => {
+          const el = document.querySelector("#vault");
+          if (el) {
+            el.style.borderColor = `rgba(54,54,54,${1 - 0.15 * pulse.v})`;
+          }
+        },
+      },
+      0.1,
+    );
+
+    // The cyan block sits over the Clean button and presses it on the 8.96s
+    // strong cue; the press is the payoff moment.
+    tl.fromTo(
+      "#transfer",
+      { opacity: 0, x: 880 },
+      { opacity: 1, x: 880, duration: 0.2, ease: "power1.out" },
+      1.15,
+    );
+    tl.to("#transfer", { scale: 0.94, duration: 0.1, ease: "power2.in", overwrite: "auto" }, 1.4);
+    tl.to("#transfer", { scale: 1, duration: 0.16, ease: "power2.out", overwrite: "auto" }, 1.5);
+
+    // The mass travels: rotation reads as "moving", and the ear gets the low
+    // confirmation when it lands in the vault.
+    tl.to(
+      "#transfer",
+      {
+        x: 0,
+        y: 150,
+        rotate: 12,
+        scale: 0.72,
+        duration: 0.5,
+        ease: "power2.inOut",
+      },
+      1.62,
+    );
+    tl.to(
+      "#transfer",
+      { opacity: 0, duration: 0.18, ease: "power1.in" },
+      2.12,
+    );
+
+    // The vault total counts the bytes that just landed.
+    const total = { g: 0 };
+    tl.to(
+      total,
+      {
+        g: 46.87,
+        duration: 0.85,
+        ease: "power1.out",
+        onUpdate: () => {
+          const el = document.querySelector("#vault-total");
+          if (el) {
+            el.innerHTML = `${total.g.toFixed(2)} <span id="vault-unit">GB</span>`;
+          }
+        },
+      },
+      2.1,
+    );
+
+    // Undo plus its session id: the product's proof that the move is reversible.
+    tl.fromTo(
+      "#undo-row",
+      { opacity: 0, y: 12 },
+      { opacity: 1, y: 0, duration: 0.3, ease: "power2.out" },
+      3.9,
+    );
+
+    // Hold the full set, then leave together on the crossfade.
+    tl.to(["#shot", "#vault", "#undo-row"], {
+      opacity: 0,
+      duration: 0.45,
+      ease: "power1.in",
+    }, 5.0);
+
+    window.__timelines["scene3"] = tl;
+  </script>
+</template>

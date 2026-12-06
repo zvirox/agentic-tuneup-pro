@@ -7,3 +7,7 @@
 *.db-shm
 *.sock
 .DS_Store
+
+# /brag video deliverables; the .hyperframes dir is render cache
+brag-output/composition/.hyperframes/
+brag-output/composition/node_modules/

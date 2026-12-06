@@ -19,7 +19,8 @@ pub struct ExecutionReport {
     pub output: String,
 }
 use atp_cleaner::{
-    CleanExecutionOutput, CleanerExecutor, ParallelScanner, RuleEngine, ScanSummary,
+    CleanExecutionOutput, CleanerExecutor, DuplicateFinder, DuplicateReport, ParallelScanner,
+    RuleEngine, ScanSummary,
 };
 use atp_core::{AuditEntry, ExecutionResult, Plan, QuarantineSessionRecord};
 use atp_monitor::{
@@ -28,7 +29,8 @@ use atp_monitor::{
 use atp_pkg::{PackageInfo, PackageManagerManager, PackagePlan, PackageUpdate};
 use atp_procs::{
     AppProcessGroup, AutostartEntry, AutostartManager, ConfigLeftover, ConfigLeftoverFinder,
-    ProcessEntry, ProcessManager, ServiceEntry, StartupAnalyzer, StartupReport, SystemdManager,
+    ProcessEntry, ProcessManager, SecurityAuditor, SecurityReport, ServiceEntry, StartupAnalyzer,
+    StartupReport, SystemdManager,
 };
 use atp_safety::{
     AuditStore, QuarantineStore, SnapshotCapability, SnapshotManager, SnapshotProvider,
@@ -520,6 +522,28 @@ pub fn autostart_toggle(file_name: String, enabled: bool) -> Result<(), String> 
 }
 
 /// Boot-time breakdown plus the costliest systemd units.
+/// Local security and privacy audit: exposed listeners, unconfined binaries
+/// and world-writable paths.
+/// Scans the given roots for duplicate content and oversized files.
+///
+/// Hard links are collapsed per inode, so the reported saving is what removing
+/// the duplicates would actually free.
+#[command]
+pub async fn dupe_scan(roots: Vec<String>) -> Result<DuplicateReport, String> {
+    tokio::task::spawn_blocking(move || {
+        let paths: Vec<std::path::PathBuf> = roots.iter().map(std::path::PathBuf::from).collect();
+        DuplicateFinder::new().scan(&paths)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[command]
+pub fn security_audit() -> Result<SecurityReport, String> {
+    Ok(SecurityAuditor::new().audit())
+}
+
 #[command]
 pub fn startup_analyze() -> Result<StartupReport, String> {
     StartupAnalyzer::analyze().map_err(|e| e.to_string())

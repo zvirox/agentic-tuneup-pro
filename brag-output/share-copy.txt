@@ -1,0 +1,1 @@
+Every other Linux cleaner rm -rf's your files. Agentic Tuneup Pro stages 4.2 GB to a SHA-256 quarantine and hands you an Undo button — zero unquarantined deletions, 97/100 system health, and it never touches your passwords or keyrings.

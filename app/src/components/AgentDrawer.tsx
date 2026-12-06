@@ -34,6 +34,21 @@ import { PlanStepCard } from "./PlanStepCard";
 import { VoiceWaveform } from "./VoiceWaveform";
 import { LinearButton, LinearCard } from "./linear";
 
+const PROVIDER_LABELS: Record<LlmProviderType, string> = {
+  sovereign_offline: "the offline planner",
+  ollama: "local Ollama",
+  claude: "Anthropic Claude",
+  openai: "OpenAI",
+};
+
+/** Mirrors AgentConfig::default_model in app/src-tauri/src/agent.rs. */
+const DEFAULT_MODELS: Record<LlmProviderType, string> = {
+  sovereign_offline: "offline-planner",
+  ollama: "llama3.1:latest",
+  claude: "claude-sonnet-4-5",
+  openai: "gpt-4o-mini",
+};
+
 function formatBytes(bytes?: number | null): string {
   if (!bytes || bytes === 0) return "0 B";
   const k = 1024;
@@ -74,7 +89,7 @@ export function AgentDrawer({
     if (isOpen) {
       agentGetConfig().then(setConfig).catch(() => {});
       agentGetActivePlan().then(setActivePlan).catch(() => {});
-      agentHasApiKey("ollama")
+      agentHasApiKey(config.provider)
         .then(setHasStoredKey)
         .catch(() => setHasStoredKey(false));
       setTimeout(() => inputRef.current?.focus(), 150);
@@ -236,7 +251,7 @@ export function AgentDrawer({
 
   const handleClearApiKey = async () => {
     try {
-      await agentClearApiKey("ollama");
+      await agentClearApiKey(config.provider);
       setHasStoredKey(false);
       setApiKeyDraft("");
       onTriggerToast("Stored API key removed");
@@ -252,16 +267,24 @@ export function AgentDrawer({
     onTriggerToast("Agent plan aborted and locks dropped.");
   };
 
-  const handleSaveConfig = async (newProvider: LlmProviderType, newModel: string) => {
+  const handleSaveConfig = async (newProvider: LlmProviderType, newModel?: string) => {
+    const model = newModel ?? DEFAULT_MODELS[newProvider];
     const updated: AgentConfig = {
       ...config,
       provider: newProvider,
-      model: newModel,
+      model,
     };
     setConfig(updated);
     await agentUpdateConfig(updated);
+    setHasStoredKey(false);
+    setApiKeyDraft("");
+    if (newProvider !== "sovereign_offline") {
+      agentHasApiKey(newProvider)
+        .then(setHasStoredKey)
+        .catch(() => setHasStoredKey(false));
+    }
     setSettingsOpen(false);
-    onTriggerToast(`Agent provider set to ${newProvider}.`);
+    onTriggerToast(`Agent provider set to ${PROVIDER_LABELS[newProvider]}.`);
   };
 
   if (!isOpen) return null;
@@ -341,6 +364,32 @@ export function AgentDrawer({
               >
                 <div className="font-semibold text-xs">Local Ollama</div>
                 <div className="text-[11px] text-faint">localhost:11434</div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleSaveConfig("claude")}
+                className={`p-2.5 rounded-md border text-left cursor-pointer transition-colors duration-150 ${
+                  config.provider === "claude"
+                    ? "bg-primary-tint border-primary text-primary-text font-medium"
+                    : "bg-surface border-border text-muted hover:text-fg"
+                }`}
+              >
+                <div className="font-semibold text-xs">Anthropic Claude</div>
+                <div className="text-[11px] text-faint">Tool calling · api key</div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleSaveConfig("openai")}
+                className={`p-2.5 rounded-md border text-left cursor-pointer transition-colors duration-150 ${
+                  config.provider === "openai"
+                    ? "bg-primary-tint border-primary text-primary-text font-medium"
+                    : "bg-surface border-border text-muted hover:text-fg"
+                }`}
+              >
+                <div className="font-semibold text-xs">OpenAI</div>
+                <div className="text-[11px] text-faint">Function calling · api key</div>
               </button>
             </div>
           </div>
