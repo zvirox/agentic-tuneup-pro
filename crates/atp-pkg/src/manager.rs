@@ -1,6 +1,7 @@
 use crate::appimage::AppImageBackend;
 use crate::backend::{PackageBackend, PackageInfo, PackagePlan, PackageUpdate};
 use crate::flatpak::FlatpakBackend;
+use crate::global::GlobalBackend;
 use crate::native::NativeBackend;
 use crate::privileged::{PackageOpOutcome, PrivilegedHelper};
 use crate::snap::SnapBackend;
@@ -38,6 +39,12 @@ impl PackageManagerManager {
         let snap = SnapBackend::new();
         if snap.is_available() {
             backends.push(Box::new(snap));
+        }
+
+        // User-level managers (cargo/npm/pipx) are invisible to the distro, so
+        // their packages are listed alongside the system ones.
+        for global in GlobalBackend::available() {
+            backends.push(Box::new(global));
         }
 
         Self { backends }
@@ -152,6 +159,24 @@ impl PackageManagerManager {
             ));
         }
 
+        // User-level managers own their installs: running `cargo install` or
+        // `npm -g` as root would write into root's home, not the user's. They
+        // are listed and previewed, and the user runs the manager's own
+        // command. Nothing about that is a bug to work around.
+        const USER_LEVEL: [&str; 3] = ["cargo", "npm", "pipx"];
+        if USER_LEVEL.contains(&backend_id) {
+            return Err(CoreError::new(
+                ErrorKind::Pkg,
+                "pkg.user_level_backend",
+                false,
+                format!(
+                    "'{backend_id}' installs into your home directory and cannot be run as root. \
+                     ATP lists and previews these packages; run the manager's own command to change them."
+                ),
+                Some(serde_json::json!({ "backend": backend_id })),
+            ));
+        }
+
         let helper_action = match action_type {
             "purge_orphans" | "autoremove" => "autoremove",
             other => other,
@@ -175,5 +200,36 @@ mod tests {
     async fn test_manager_instantiation() {
         let manager = PackageManagerManager::new();
         let _ = manager.list_all_installed(None).await;
+    }
+
+    #[tokio::test]
+    async fn test_user_level_backends_refuse_execution() {
+        // cargo/npm/pipx installs belong to the user; running them as root
+        // would write into root's home, so execution is refused with a reason.
+        let manager = PackageManagerManager::new();
+        for backend in ["cargo", "npm", "pipx"] {
+            let err = manager
+                .execute_action("remove", backend, "ripgrep")
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "pkg.user_level_backend", "{backend}");
+            assert!(
+                err.user_message.contains("home directory"),
+                "the reason must say why: {}",
+                err.user_message
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_prepare_still_works_for_user_level_backends() {
+        // Refusing execution must not hide the packages: previews stay real.
+        let manager = PackageManagerManager::new();
+        let plan = manager
+            .prepare_action("remove", "cargo", "ripgrep")
+            .await
+            .unwrap();
+        assert_eq!(plan.action_type, "remove");
+        assert!(!plan.requires_polkit, "a user install needs no root");
     }
 }

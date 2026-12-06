@@ -21,6 +21,9 @@ import {
 import { PackageInfo, PackagePlan, PackageUpdate } from "../types";
 import { LinearButton, LinearCard, LinearDialog } from "./linear";
 
+/** Managers whose installs belong to the user and cannot be run as root. */
+const USER_LEVEL_BACKENDS: readonly string[] = ["cargo", "npm", "pipx"];
+
 function formatBytes(bytes?: number | null): string {
   if (!bytes || bytes === 0) return "—";
   const k = 1024;
@@ -51,6 +54,9 @@ export function AppsView({
   } | null>(null);
   const [executingPlan, setExecutingPlan] = useState(false);
   const [planProgress, setPlanProgress] = useState<string | null>(null);
+  /** cargo/npm/pipx install into the user's home, so ATP never executes them. */
+  const isUserLevelBackend =
+    activeTarget !== null && USER_LEVEL_BACKENDS.includes(activeTarget.backend);
 
   const loadData = async () => {
     setLoading(true);
@@ -251,7 +257,7 @@ export function AppsView({
                 <span className="text-muted flex items-center gap-1 mr-1">
                   <Filter className="size-3" aria-hidden="true" /> Source:
                 </span>
-                {(["all", "flatpak", "pacman", "apt", "dnf", "zypper", "snap", "appimage"] as const).map((source) => (
+                {(["all", "flatpak", "pacman", "apt", "dnf", "zypper", "snap", "appimage", "cargo", "npm", "pipx"] as const).map((source) => (
                   <button
                     key={source}
                     type="button"
@@ -565,13 +571,21 @@ export function AppsView({
               </div>
             )}
 
-            <div className="p-3 rounded-md bg-surface-2 border border-border text-xs text-muted">
-              Confirming hands this plan to the privileged helper
-              (`in.zvirox.AgenticTuneupHelper`) over the system D-Bus. Polkit will
-              ask you to authorize it before anything changes, and the action is
-              written to the audit trail. Tier 3 mutations take a filesystem
-              snapshot first.
-            </div>
+            {isUserLevelBackend ? (
+              <div className="p-3 rounded-md bg-amber/10 border border-amber/30 text-xs text-fg">
+                <code className="font-mono text-amber">{activeTarget.backend}</code> installs
+                into your home directory, so ATP lists and previews it but cannot change it as
+                root. Run the manager&apos;s own command to install or remove this package.
+              </div>
+            ) : (
+              <div className="p-3 rounded-md bg-surface-2 border border-border text-xs text-muted">
+                Confirming hands this plan to the privileged helper
+                (`in.zvirox.AgenticTuneupHelper`) over the system D-Bus. Polkit will
+                ask you to authorize it before anything changes, and the action is
+                written to the audit trail. Tier 3 mutations take a filesystem
+                snapshot first.
+              </div>
+            )}
 
             <div className="flex justify-end gap-2 pt-1">
               <LinearButton variant="secondary" size="sm" onClick={() => setActivePlan(null)}>
@@ -580,11 +594,17 @@ export function AppsView({
               <LinearButton
                 variant="danger"
                 size="sm"
-                disabled={executingPlan || !activeTarget}
+                disabled={executingPlan || !activeTarget || isUserLevelBackend}
                 onClick={handleConfirmPlan}
               >
                 <Trash2 className="size-3.5" aria-hidden="true" />
-                <span>{executingPlan ? "Executing..." : "Confirm & Execute"}</span>
+                <span>
+                  {executingPlan
+                    ? "Executing..."
+                    : isUserLevelBackend
+                    ? "Not executable here"
+                    : "Confirm & Execute"}
+                </span>
               </LinearButton>
             </div>
           </>

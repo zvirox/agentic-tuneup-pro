@@ -49,7 +49,8 @@
   - [x] `pkg_cancel_plan` with progress events: an in-flight plan registers a `CancellationToken` in `ACTIVE_PKG_PLANS`, honors it before execution, and emits `evt://pkg/plan_started|plan_progress|plan_completed|plan_failed`. The plan token is verified against the plan the user reviewed.
   - [x] Update MCP `tuneup.remove_packages` / `tuneup.purge_orphans` to prepare token-bound plans and `tuneup.execute_package_plan` to execute them after an approval token.
   - [x] Added Snap (`atp-pkg::snap::SnapBackend`: real listing, updates and removal previews) and zypper/SUSE support in the native backend, plus helper-side execution. The AppsView source filter now offers dnf, zypper and snap.
-- [ ] Expand further: Homebrew, global npm, cargo, pipx, manual `.deb`/`.rpm` inspection.
+- [x] Added cargo / npm / pipx "global" backends (`atp-pkg::global`): packages installed into the user's home are invisible to the distro, so they are now listed beside the system ones. Verified against this host's real `cargo install --list` and `npm -g` output. Execution is refused for them rather than run as root — a user-level install run as root would write into root's home — and the UI says so instead of offering a button that fails.
+- [ ] Expand further: Homebrew, manual `.deb`/`.rpm` inspection.
 
 - **B. Cleaner Coverage & Retention (`atp-cleaner`, `atp-safety`)**
   - [x] Add rules for browser cookies, browsing history, session storage, and download history (`rules/browser_data.toml`: Chromium, Edge, Opera, Vivaldi, Flatpak and Snap profiles).
