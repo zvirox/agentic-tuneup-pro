@@ -438,6 +438,36 @@ export async function pkgPrepareAction(
 }
 
 /** Result of executing a package plan through the Polkit helper. */
+export interface TreemapNode {
+  id: string;
+  label: string;
+  kind: "root" | "category" | "rule" | "path";
+  bytes: number;
+  /** Fraction of the parent's bytes, 0..1. */
+  share: number;
+  /** Rectangle in normalized 0..1 space, relative to the parent. */
+  rect: { x: number; y: number; w: number; h: number };
+  children: TreemapNode[];
+}
+
+export interface MaintenanceSchedule {
+  /** systemd OnCalendar value. */
+  onCalendar: string;
+  sourcePhrase: string;
+  /** What the parser understood, for the review screen. */
+  humanSummary: string;
+}
+
+export interface UpdateBrief {
+  packageId: string;
+  backend: string;
+  currentVersion: string;
+  newVersion: string;
+  changelogLines: string[];
+  /** Where the local changelog came from, or null when there is none. */
+  source: string | null;
+}
+
 export interface ExecutionReport {
   plan_id: string;
   action_type: string;
@@ -463,6 +493,23 @@ export async function pkgExecutePlan(
 
 export async function pkgCancelPlan(planId: string): Promise<boolean> {
   return safeInvoke<boolean>("pkg_cancel_plan", { planId });
+}
+
+// ================= P3: Treemap, Scheduling, Changelog =================
+
+/** The disk treemap: where the reclaimable space actually lives. */
+export async function treemapBuild(): Promise<TreemapNode> {
+  return safeInvoke<TreemapNode>("treemap_build");
+}
+
+/** Parses "every Sunday at 2am" into a systemd OnCalendar schedule. */
+export async function scheduleParse(phrase: string): Promise<MaintenanceSchedule> {
+  return safeInvoke<MaintenanceSchedule>("schedule_parse", { phrase });
+}
+
+/** What is locally known about the pending updates. */
+export async function updatesBrief(): Promise<UpdateBrief[]> {
+  return safeInvoke<UpdateBrief[]>("updates_brief");
 }
 
 // ================= Process & Services IPC =================

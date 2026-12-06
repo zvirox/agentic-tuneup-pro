@@ -1,5 +1,6 @@
 pub mod appimage;
 pub mod backend;
+pub mod changelog;
 pub mod detector;
 pub mod flatpak;
 pub mod global;
@@ -10,6 +11,7 @@ pub mod snap;
 
 pub use appimage::AppImageBackend;
 pub use backend::{PackageBackend, PackageInfo, PackagePlan, PackageUpdate};
+pub use changelog::{ChangelogIntel, SystemReport, UpdateBrief, build_report};
 pub use detector::{DistroFamily, HostSystemProfile};
 pub use flatpak::FlatpakBackend;
 pub use global::{GlobalBackend, GlobalTool};

@@ -102,13 +102,13 @@
 
 ### P3 — Advanced Post-Hardening Features (Build After P0–P2 Green)
 
-- [ ] Interactive Disk Treemap (beyond Dashboard's category allocation bar)
+- [x] Interactive Disk Treemap (`atp-cleaner::treemap`): squarified layout (Bruls/Huizing/van Wijk) turning a scan into a rectangle hierarchy whose areas are proportional to the bytes found. Verified on this host: 14.2 GB root splitting 60.6% package archives / 38.1% dev artifacts / 1.3% system caches / 0.02% browsers, with squared leaves. Exposed as `treemap_build`.
 - [x] Security & Privacy Audit (`atp-procs::security::SecurityAuditor`): reads `/proc/net/tcp{,6}` for non-loopback listeners and resolves the owning process by inode, finds AppImage binaries running from `~/Applications`, `~/.local/bin` or `~/Downloads`, and flags world-writable paths in the directories that hold executables or secrets. Every finding carries a concrete remediation. Parser verified against this host's real `/proc/net/tcp`.
-- [ ] Natural-Language Maintenance Scheduling
+- [x] Natural-Language Maintenance Scheduling (`atp-procs::schedules::parse_schedule`): turns "clean my caches every Sunday at 2am" into a systemd `OnCalendar` spec. Handles clock times with am/pm and midnight/noon, named weekdays including plurals and weekends, day counts, and hour/minute intervals; refuses anything it cannot read rather than guessing a wrong timer. Only the spec is produced — installing the timer stays a privileged action.
 - [x] Config-Leftover Finder for uninstalled packages (`ConfigLeftoverFinder`: scans `~/.config`, `~/.cache` and `~/.local/share` and reports candidates whose owning package is gone, with sizes; deliberately lists candidates rather than deleting)
 - [x] Hard-link-aware SHA-256 Duplicate & Large-File Finder (`atp-cleaner::dupes`): groups by size first so only plausible candidates are hashed, then groups by `(size, digest)`. Hard links are collapsed per `(dev, inode)` so N names for one inode no longer reads as an N× saving; the reported figure is exactly what removing the duplicates would free. Large files are reported beside the groups, symlinks are never followed, and protected paths are skipped.
 - [x] Startup Time Analysis (`systemd-analyze blame` / `StartupAnalyzer` in `atp-procs::startup`: firmware/loader/kernel/userspace phases and the ten costliest units, with duration parsing tested)
-- [ ] Update Changelog Intelligence & Redacted System Report Export
+- [x] Update Changelog Intelligence & Redacted System Report Export (`atp-pkg::changelog` + `atp-core::redact`): reads a pending update's installed changelog from `/usr/share/doc/<package>/` (plain and gzipped, newest entry capped at 12 lines) and says so plainly when a package ships none — nothing is fetched, per the no-telemetry principle. `redact` collapses every home path to `~` at a path boundary, including occurrences embedded mid-sentence, and masks network addresses to `x.x.x.N`. Verified against this host's real `/usr/share/doc` tree.
 
 ---
 

@@ -20,17 +20,19 @@ pub struct ExecutionReport {
 }
 use atp_cleaner::{
     CleanExecutionOutput, CleanerExecutor, DuplicateFinder, DuplicateReport, ParallelScanner,
-    RuleEngine, ScanSummary,
+    RuleEngine, ScanSummary, TreemapNode,
 };
 use atp_core::{AuditEntry, ExecutionResult, Plan, QuarantineSessionRecord};
 use atp_monitor::{
     DiagnosticEngine, DiagnosticReport, HealthScore, TelemetryMonitor, TelemetrySnapshot,
 };
-use atp_pkg::{PackageInfo, PackageManagerManager, PackagePlan, PackageUpdate};
+use atp_pkg::{
+    ChangelogIntel, PackageInfo, PackageManagerManager, PackagePlan, PackageUpdate, UpdateBrief,
+};
 use atp_procs::{
     AppProcessGroup, AutostartEntry, AutostartManager, ConfigLeftover, ConfigLeftoverFinder,
-    ProcessEntry, ProcessManager, SecurityAuditor, SecurityReport, ServiceEntry, StartupAnalyzer,
-    StartupReport, SystemdManager,
+    MaintenanceSchedule, ProcessEntry, ProcessManager, SecurityAuditor, SecurityReport,
+    ServiceEntry, StartupAnalyzer, StartupReport, SystemdManager,
 };
 use atp_safety::{
     AuditStore, QuarantineStore, SnapshotCapability, SnapshotManager, SnapshotProvider,
@@ -528,6 +530,71 @@ pub fn autostart_toggle(file_name: String, enabled: bool) -> Result<(), String> 
 ///
 /// Hard links are collapsed per inode, so the reported saving is what removing
 /// the duplicates would actually free.
+/// Builds the disk treemap for the current scan, so the dashboard can show
+/// where the reclaimable space actually lives.
+#[command]
+pub async fn treemap_build() -> Result<TreemapNode, String> {
+    tokio::task::spawn_blocking(|| {
+        let engine = RuleEngine::discover_and_load().map_err(|e| e.to_string())?;
+        let mut summary = ParallelScanner::scan_rules(engine.rules());
+        for cat in &mut summary.categories {
+            for r in &mut cat.rules {
+                r.matched_paths.clear();
+            }
+        }
+        Ok::<TreemapNode, String>(atp_cleaner::build_treemap(&summary))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Parses a natural-language maintenance phrase into a systemd schedule.
+///
+/// Only the schedule is produced; installing the timer is a privileged action
+/// routed through the helper.
+#[command]
+pub fn schedule_parse(phrase: String) -> Result<MaintenanceSchedule, String> {
+    atp_procs::parse_schedule(&phrase)
+}
+
+/// What is locally known about the pending updates.
+///
+/// Reads installed changelogs under /usr/share/doc; nothing is fetched,
+/// because ATP ships no network calls or telemetry.
+#[command]
+pub async fn updates_brief(doc_root: Option<String>) -> Result<Vec<UpdateBrief>, String> {
+    let root = std::path::PathBuf::from(doc_root.unwrap_or_else(|| "/usr/share/doc".into()));
+
+    // The package queries are async, so they run here; only the changelog file
+    // reads are pushed off-thread.
+    let manager = PackageManagerManager::new();
+    let updates = manager
+        .check_all_updates()
+        .await
+        .map_err(|e| e.to_string())?;
+    let installed = manager
+        .list_all_installed(None)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    tokio::task::spawn_blocking(move || {
+        Ok::<Vec<UpdateBrief>, String>(
+            updates
+                .iter()
+                .map(|update| {
+                    ChangelogIntel::for_package(
+                        update,
+                        installed.iter().find(|p| p.id == update.package_id),
+                        &root,
+                    )
+                })
+                .collect(),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[command]
 pub async fn dupe_scan(roots: Vec<String>) -> Result<DuplicateReport, String> {
     tokio::task::spawn_blocking(move || {
