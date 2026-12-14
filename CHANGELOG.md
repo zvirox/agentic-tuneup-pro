@@ -9,6 +9,21 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.1.0-beta.5] - 2026-12-14
+
+### Fixed
+- Fixed a critical cleanup bug that could move source files into quarantine through pnpm workspace links. Cleanup now excludes `~/Projects`, detects projects elsewhere, rejects linked paths and rechecks file identity before staging.
+- Added SHA-256 verification, recovery records and conflict protection for Undo. If files went missing after an earlier cleanup, preserve the quarantine and review it before purging anything. Updating does not restore files automatically.
+- A failed Secret Service lookup no longer reports a saved API key. Tests use isolated credentials.
+
+### Changed
+- Cleanup requires a fresh, single-use preview. MCP clients must pass `previewId` from `tuneup.scan_junk` to cleanup calls. Re-scan after ten minutes or if the selection changes.
+- Disabled broad cleanup rules including stale dependencies and build trees where eligibility cannot be established. Custom cleanup rules are limited to `~/.cache/thumbnails/` and `~/.cache/atp-custom/`.
+- Cleanup reports bytes staged in quarantine. Disk space is reclaimed on purge.
+
+### Added
+- Since beta.4, this release also includes package action approvals, more package backends, agent tool calls, cookie keep-lists, duplicate detection and disk usage visualization.
+
 ## [0.1.0-beta.4] - 2026-11-26
 
 ### Fixed
