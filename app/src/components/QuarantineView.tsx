@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Archive,
@@ -42,6 +42,8 @@ export const QuarantineView: React.FC<QuarantineViewProps> = ({ onNotify }) => {
   const [filter, setFilter] = useState<"all" | "active" | "restored">("all");
   const [purgeTarget, setPurgeTarget] = useState<string | null>(null);
 
+  const purging = useRef(false);
+
   const fetchSessions = async () => {
     setLoading(true);
     try {
@@ -59,6 +61,8 @@ export const QuarantineView: React.FC<QuarantineViewProps> = ({ onNotify }) => {
   }, []);
 
   const handlePurge = async (sessionId: string) => {
+    if (purging.current) return;
+    purging.current = true;
     try {
       const bytes = await purgeQuarantine(sessionId);
       onNotify?.(`Permanently purged ${formatBytes(bytes)} from session ${sessionId}`);
@@ -67,6 +71,8 @@ export const QuarantineView: React.FC<QuarantineViewProps> = ({ onNotify }) => {
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       onNotify?.(`Purge failed: ${msg}`);
+    } finally {
+      purging.current = false;
     }
   };
 

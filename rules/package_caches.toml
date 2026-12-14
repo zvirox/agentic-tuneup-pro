@@ -1,14 +1,4 @@
 [[rule]]
-id = "flatpak-unused-runtimes"
-name = "Unused Flatpak Runtimes"
-category = "package_cache"
-description = "Old GNOME, KDE, and Freedesktop runtimes no longer required by any installed Flatpak application"
-paths = ["/var/lib/flatpak/runtime/**", "~/.local/share/flatpak/runtime/**"]
-requires_closed = []
-risk_tier = 3
-explanation = "Old Flatpak runtime revisions. Safely pruned without affecting any current application."
-
-[[rule]]
 id = "pacman-cache"
 name = "Pacman Package Cache"
 category = "package_cache"

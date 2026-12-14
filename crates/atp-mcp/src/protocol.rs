@@ -159,7 +159,7 @@ pub fn default_mcp_tools() -> Vec<McpToolDefinition> {
         McpToolDefinition {
             name: "tuneup.scan_junk".into(),
             description:
-                "Scans system, browser, package, and dev caches; returns reclaimable bytes".into(),
+                "Scans approved caches and returns previewId for a single cleanup within ten minutes".into(),
             risk_tier: 1,
             parameters: serde_json::json!({
                 "type": "object",
@@ -168,7 +168,7 @@ pub fn default_mcp_tools() -> Vec<McpToolDefinition> {
                         "type": "array",
                         "items": {
                             "type": "string",
-                            "enum": ["system", "browser", "package_cache", "dev", "app"]
+                            "enum": ["system", "browser", "package_cache", "app_cache"]
                         }
                     }
                 }
@@ -182,12 +182,13 @@ pub fn default_mcp_tools() -> Vec<McpToolDefinition> {
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
+                    "previewId":{"type":"string"},
                     "ruleIds": {
                         "type": "array",
                         "items": { "type": "string" }
                     }
                 },
-                "required": ["ruleIds"]
+                "required": ["ruleIds","previewId"]
             }),
         },
         McpToolDefinition {
@@ -206,7 +207,7 @@ pub fn default_mcp_tools() -> Vec<McpToolDefinition> {
         McpToolDefinition {
             name: "tuneup.purge_quarantine".into(),
             description:
-                "Permanently deletes quarantined files for a specific session or older than N days"
+                "Permanently deletes quarantined files for a specific session or expired after seven days"
                     .into(),
             risk_tier: 3,
             parameters: serde_json::json!({
@@ -295,14 +296,14 @@ pub fn default_mcp_tools() -> Vec<McpToolDefinition> {
         McpToolDefinition {
             name: "atp.system.clean_package_cache".into(),
             description:
-                "Purges obsolete package caches and orphaned libraries to reclaim disk space."
+                "Stages package archives from a package_cache preview."
                     .into(),
             risk_tier: 3,
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "aggressive": { "type": "boolean", "default": false }
-                }
+                    "previewId":{"type":"string"}
+                }, "required":["previewId"]
             }),
         },
         McpToolDefinition {

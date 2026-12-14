@@ -47,7 +47,7 @@ export async function listQuarantineSessions(): Promise<QuarantineSessionRecord[
       session_id: "q_20261122_084500_8f3a",
       created_at: Math.floor(Date.now() / 1000) - 3600,
       expires_at: Math.floor(Date.now() / 1000) + 6 * 86400,
-      rule_ids_json: JSON.stringify(["chrome-cache", "system-tmp", "stale-node-modules"]),
+      rule_ids_json: JSON.stringify(["chrome-cache", "system-thumbnails"]),
       bytes_reclaimed: 4509715660,
       file_count: 1420,
       status: "active",
@@ -91,7 +91,7 @@ export async function getAuditLog(limit = 50, initiator?: string): Promise<Audit
       timestamp: Math.floor(Date.now() / 1000) - 300,
       initiator: "starship",
       action_type: "tuneup.clean_junk",
-      target: "chrome-cache, system-tmp",
+      target: "chrome-cache, system-thumbnails",
       risk_tier: 2,
       status: "success",
       details_json: JSON.stringify({ bytes_reclaimed: 4509715660, undo_session_id: "q_20261122_084500_8f3a" }),
@@ -226,8 +226,9 @@ export async function subscribeTelemetry(
 
 export async function cleanerScan(categories?: string[]): Promise<ScanSummary> {
   const mockFallback: ScanSummary = {
-    total_reclaimable_bytes: 4509715660,
-    total_file_count: 1420,
+    preview_id: "demo",
+    total_reclaimable_bytes: 2195577600,
+    total_file_count: 1000,
     blocked_by_running_apps: false,
     categories: [
       {
@@ -266,27 +267,6 @@ export async function cleanerScan(categories?: string[]): Promise<ScanSummary> {
         ],
       },
       {
-        category_id: "dev",
-        display_name: "Development Artifacts",
-        reclaimable_bytes: 2314138060,
-        file_count: 420,
-        rules: [
-          {
-            rule_id: "stale-node-modules",
-            name: "Stale node_modules",
-            category: "dev",
-            risk_tier: 2,
-            reclaimable_bytes: 2254857830,
-            file_count: 380,
-            sample_paths: [
-              "/home/user/Projects/old-web-app/node_modules",
-            ],
-            matched_paths: [],
-            running_apps_blocking: [],
-          },
-        ],
-      },
-      {
         category_id: "system",
         display_name: "System Caches & Logs",
         reclaimable_bytes: 780000000,
@@ -314,18 +294,19 @@ export async function cleanerScan(categories?: string[]): Promise<ScanSummary> {
 }
 
 export async function cleanerExecuteClean(
-  selectedRuleIds: string[]
+  selectedRuleIds: string[],
+  previewId?: string
 ): Promise<CleanExecutionOutput> {
   const mockFallback: CleanExecutionOutput = {
     session_id: `q_${Math.floor(Date.now() / 1000)}_8f3a`,
-    bytes_freed: 4509715660,
-    files_count: 1420,
+    bytes_staged: 2195577600,
+    files_count: 1000,
     quarantine_path: "/home/user/.local/share/agentic-tuneup-pro/quarantine/q_mock",
   };
 
   return safeInvoke<CleanExecutionOutput>(
     "cleaner_execute_clean",
-    { selectedRuleIds },
+    { selectedRuleIds, previewId },
     mockFallback
   );
 }
@@ -681,10 +662,10 @@ export async function agentSendPrompt(prompt: string): Promise<TaskPlan> {
         step_index: 1,
         tool_name: "tuneup.clean_junk",
         risk_tier: 2,
-        description: "Move safe cache and temporary file targets into atomic quarantine store",
-        arguments: { ruleIds: ["system-tmp", "chrome-cache"] },
+        description: "Stage selected cache files in quarantine",
+        arguments: { ruleIds: ["system-thumbnails", "chrome-cache"] },
         status: "waiting_approval",
-        diff_summary: "Reclaims ~4.2 GB of storage with instant 1-click Undo",
+        diff_summary: "Stages cache files in quarantine with Undo",
       },
     ],
     total_disk_delta_bytes: -4509715660,

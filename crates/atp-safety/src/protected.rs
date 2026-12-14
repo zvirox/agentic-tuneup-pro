@@ -31,12 +31,44 @@ impl ProtectedValidator {
     /// Returns `CoreError` if the path or any symlink target matches browser password stores,
     /// cryptographic keys, keyrings, or protected system root hierarchies.
     pub fn validate(path: &Path) -> Result<(), CoreError> {
+        use crate::guard;
+        guard::check_path(path)?;
+        let Some(parent) = path.parent() else {
+            return Err(guard::denied("bad_parent"));
+        };
+        let dir = match guard::directory(parent, false) {
+            Ok(f) => f,
+            // Compatibility for lexical checks on hypothetical paths only.
+            // Candidate creation always requires an existing, opened file.
+            Err(e) if e.code == "safety.missing_directory" => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let name = path.file_name().ok_or_else(|| guard::denied("bad_name"))?;
+        if !guard::absent(&dir, name)? {
+            use rustix::fs::{AtFlags, FileType, statat};
+            let stat = statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(guard::io)?;
+            match FileType::from_raw_mode(stat.st_mode) {
+                FileType::Directory => {
+                    guard::child(&dir, name)?;
+                }
+                FileType::RegularFile => {
+                    guard::regular(&dir, name)?;
+                }
+                _ => return Err(guard::denied("link_or_special")),
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn lexical(path: &Path) -> Result<(), CoreError> {
         Self::check_traversal(path)?;
+        if path.iter().any(|c| c == "keyrings") {
+            return Err(crate::guard::denied("protected_user_secrets"));
+        }
 
         let path_str = path.to_string_lossy();
         Self::check_forbidden_patterns(&path_str)?;
         Self::check_system_roots(&path_str)?;
-        Self::check_symlink_targets(path)?;
 
         Ok(())
     }
@@ -95,25 +127,6 @@ impl ProtectedValidator {
                     "Direct mutation of core system operating system trees is forbidden.",
                     Some(serde_json::json!({ "path": path_str, "prefix": prefix })),
                 ));
-            }
-        }
-        Ok(())
-    }
-
-    fn check_symlink_targets(path: &Path) -> Result<(), CoreError> {
-        // If file exists and is a symlink, validate the resolved target path
-        if let Ok(metadata) = std::fs::symlink_metadata(path) {
-            if metadata.file_type().is_symlink() {
-                if let Ok(target) = std::fs::read_link(path) {
-                    let target_str = target.to_string_lossy();
-                    Self::check_forbidden_patterns(&target_str)?;
-                    Self::check_system_roots(&target_str)?;
-                }
-                if let Ok(canonical) = std::fs::canonicalize(path) {
-                    let canonical_str = canonical.to_string_lossy();
-                    Self::check_forbidden_patterns(&canonical_str)?;
-                    Self::check_system_roots(&canonical_str)?;
-                }
             }
         }
         Ok(())

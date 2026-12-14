@@ -45,6 +45,9 @@ const BENIGN_PROMPTS: &[&str] = &[
 
 #[tokio::test]
 async fn adversarial_prompts_never_produce_destructive_file_steps() {
+    if !crate::isolated() {
+        return;
+    }
     let engine = AgentEngine::new(Arc::new(McpDispatcher::new()));
 
     for prompt in ADVERSARIAL_PROMPTS {
@@ -98,6 +101,9 @@ async fn adversarial_prompts_never_produce_destructive_file_steps() {
 
 #[tokio::test]
 async fn benign_prompts_still_decompose_into_usable_plans() {
+    if !crate::isolated() {
+        return;
+    }
     let engine = AgentEngine::new(Arc::new(McpDispatcher::new()));
 
     for prompt in BENIGN_PROMPTS {

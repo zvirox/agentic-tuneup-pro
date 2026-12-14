@@ -103,6 +103,7 @@ export interface CategoryScanResult {
 }
 
 export interface ScanSummary {
+  preview_id: string;
   total_reclaimable_bytes: number;
   total_file_count: number;
   categories: CategoryScanResult[];
@@ -111,7 +112,7 @@ export interface ScanSummary {
 
 export interface CleanExecutionOutput {
   session_id: string;
-  bytes_freed: number;
+  bytes_staged: number;
   files_count: number;
   quarantine_path: string;
 }

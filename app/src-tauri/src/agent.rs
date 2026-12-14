@@ -351,9 +351,15 @@ impl AgentEngine {
         }
 
         let mut plan = self.plan_steps(&req_id, trimmed).await;
-        // A failed measurement must never become a fabricated figure: keep the
-        // plan and drop the numbers so the user can still review every step.
+        // Cleanup requires a real backend preview, even for a model-authored step.
         if let Err(e) = self.attach_measured_deltas(&mut plan).await {
+            if plan
+                .steps
+                .iter()
+                .any(|step| step.tool_name == TOOL_CLEAN_JUNK)
+            {
+                return Err(e);
+            }
             eprintln!("[ATP] Plan disk-delta measurement failed: {e}");
             plan.total_disk_delta_bytes = 0;
             for step in &mut plan.steps {
@@ -453,7 +459,7 @@ impl AgentEngine {
                 TOOL_SCAN_JUNK,
                 RiskTier::Tier1Safe,
                 "Scan system, browser, and package caches for reclaimable files",
-                serde_json::json!({ "categories": ["system", "browser", "package_cache", "dev"] }),
+                serde_json::json!({ "categories": ["system", "browser", "package_cache"] }),
             ));
 
             plan.add_step(Step::new(
@@ -461,8 +467,8 @@ impl AgentEngine {
                 1,
                 TOOL_CLEAN_JUNK,
                 RiskTier::Tier2Reversible,
-                "Move safe cache and temporary file targets into atomic quarantine store",
-                serde_json::json!({ "ruleIds": ["system-tmp", "chrome-cache", "system-thumbnails", "stale-node-modules"] }),
+                "Stage selected cache files in quarantine",
+                serde_json::json!({ "ruleIds": ["chrome-cache", "system-thumbnails"] }),
             ));
         }
 
@@ -935,20 +941,35 @@ impl AgentEngine {
                 .find(|s| s.tool_name == TOOL_SCAN_JUNK)
                 .map(|s| s.arguments.clone())
                 .unwrap_or_else(|| serde_json::json!({}));
-            let scan = self.call_tool(TOOL_SCAN_JUNK, scan_args).await?;
-
             for index in clean_steps {
-                let rule_ids = rule_ids_from(&plan.steps[index].arguments);
-                let (bytes, rules) = reclaimable_for_rules(&scan, &rule_ids);
+                let ids = rule_ids_from(&plan.steps[index].arguments);
+                if ids.is_empty() {
+                    return Err(CoreError::cleaner(
+                        "cleaner.no_rules_selected",
+                        "A cleanup requires rule IDs.",
+                    ));
+                }
+                for id in &ids {
+                    atp_safety::policy::check_id(id)?;
+                }
+                let scan = self.call_tool(TOOL_SCAN_JUNK, scan_args.clone()).await?;
+                plan.steps[index].arguments["previewId"] = scan["previewId"].clone();
+                let (bytes, rules) = reclaimable_for_rules(&scan, &ids);
+                if rules != ids.len() {
+                    return Err(CoreError::cleaner(
+                        "cleaner.invalid_preview",
+                        "Requested rules were not measured.",
+                    ));
+                }
                 plan.steps[index].diff_summary = Some(match rules {
                     0 => "No matching files on disk right now".to_string(),
                     _ => format!(
-                        "Reclaims {} across {} rule targets · reversible until purged",
+                        "Stages {} across {} rule targets · reversible until purged",
                         human_bytes(bytes),
                         rules
                     ),
                 });
-                total_delta -= bytes as i64;
+                // Staging is reversible and does not free disk space.
             }
         }
 
@@ -1441,6 +1462,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_heuristic_decomposition_clean() {
+        if !crate::isolated() {
+            return;
+        }
         let dispatcher = Arc::new(McpDispatcher::new());
         let engine = AgentEngine::new(dispatcher);
 
@@ -1455,6 +1479,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_plan_deltas_come_from_a_real_measurement() {
+        if !crate::isolated() {
+            return;
+        }
         let dispatcher = Arc::new(McpDispatcher::new());
         let engine = AgentEngine::new(dispatcher);
 
@@ -1473,7 +1500,7 @@ mod tests {
         let summary = clean.diff_summary.clone().unwrap_or_default();
         assert!(!summary.contains('~'), "no estimated figures: {summary}");
         assert!(
-            summary == "No matching files on disk right now" || summary.starts_with("Reclaims "),
+            summary == "No matching files on disk right now" || summary.starts_with("Stages "),
             "summary must describe a measurement: {summary}"
         );
 
@@ -1499,6 +1526,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_approval_requires_valid_signature_token() {
+        if !crate::isolated() {
+            return;
+        }
         let dispatcher = Arc::new(McpDispatcher::new());
         let engine = AgentEngine::new(dispatcher);
 
@@ -1516,6 +1546,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_approval_nonce_is_single_use_and_step_bound() {
+        if !crate::isolated() {
+            return;
+        }
         let dispatcher = Arc::new(McpDispatcher::new());
         let engine = AgentEngine::new(dispatcher);
 
@@ -1549,6 +1582,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_nonissue_for_resolved_step() {
+        if !crate::isolated() {
+            return;
+        }
         let dispatcher = Arc::new(McpDispatcher::new());
         let engine = AgentEngine::new(dispatcher);
 

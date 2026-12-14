@@ -1,4 +1,5 @@
 use rusqlite::{Connection, params};
+#[cfg(test)]
 use std::fs;
 use std::path::Path;
 
@@ -17,28 +18,42 @@ impl AuditStore {
     ///
     /// Applies WAL mode, foreign keys, busy timeout, and tightens file permissions to 0600.
     pub fn open(db_path: &Path) -> Result<Self, CoreError> {
-        if let Some(parent) = db_path.parent() {
-            let _ = fs::create_dir_all(parent);
+        use crate::guard;
+        use std::os::unix::fs::MetadataExt;
+        guard::check_path(db_path)?;
+        let parent = guard::directory(
+            db_path
+                .parent()
+                .ok_or_else(|| guard::denied("bad_parent"))?,
+            true,
+        )?;
+        let name = db_path
+            .file_name()
+            .ok_or_else(|| guard::denied("bad_name"))?;
+        let file = if guard::absent(&parent, name)? {
+            guard::create_file(&parent, name)?
+        } else {
+            guard::regular(&parent, name)?
+        };
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(guard::io)?;
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut side = name.to_owned();
+            side.push(suffix);
+            if !guard::absent(&parent, &side)? {
+                guard::regular(&parent, &side)?;
+            }
         }
-
-        let conn = Connection::open(db_path).map_err(|e| {
-            CoreError::new(
-                ErrorKind::Db,
-                "db.open_failed",
-                false,
-                format!(
-                    "Failed to open SQLite database at {}: {e}",
-                    db_path.display()
-                ),
-                None,
-            )
-        })?;
-
-        #[cfg(unix)]
-        if db_path.exists() {
-            let _ = fs::set_permissions(db_path, fs::Permissions::from_mode(0o600));
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let conn = Connection::open_with_flags(db_path, flags).map_err(guard::io)?;
+        let reopened = guard::read_guarded(db_path)?
+            .metadata()
+            .map_err(guard::io)?;
+        let original = file.metadata().map_err(guard::io)?;
+        if original.ino() != reopened.ino() || original.dev() != reopened.dev() {
+            return Err(guard::denied("audit_replaced"));
         }
-
         let store = Self { conn };
         store.run_migrations()?;
         Ok(store)
@@ -46,12 +61,10 @@ impl AuditStore {
 
     /// Opens or creates the standard AuditStore at `$XDG_DATA_HOME/agentic-tuneup-pro/audit.db`.
     pub fn default_store() -> Result<Self, CoreError> {
-        let base_data = std::env::var("XDG_DATA_HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|_| {
-                let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-                std::path::PathBuf::from(home).join(".local/share")
-            });
+        let base_data = std::env::var_os("XDG_DATA_HOME").map_or(
+            crate::guard::home()?.join(".local/share"),
+            std::path::PathBuf::from,
+        );
         let db_path = base_data.join("agentic-tuneup-pro/audit.db");
         Self::open(&db_path)
     }
@@ -232,7 +245,8 @@ impl AuditStore {
                  rule_ids_json = excluded.rule_ids_json,
                  bytes_reclaimed = excluded.bytes_reclaimed,
                  file_count = excluded.file_count,
-                 status = 'active';",
+                 expires_at = excluded.expires_at
+             WHERE quarantine_sessions.status='active';",
             params![
                 manifest.session_id,
                 manifest.created_at,
@@ -261,7 +275,7 @@ impl AuditStore {
             .as_secs() as i64;
 
         self.conn.execute(
-            "UPDATE quarantine_sessions SET status = 'restored', restored_at = ?1 WHERE session_id = ?2",
+            "UPDATE quarantine_sessions SET status = 'restored', restored_at = ?1 WHERE session_id = ?2 AND status = 'active'",
             params![now, session_id],
         ).map_err(|e| {
             CoreError::new(
@@ -279,7 +293,7 @@ impl AuditStore {
     pub fn mark_quarantine_purged(&self, session_id: &str) -> Result<(), CoreError> {
         self.conn
             .execute(
-                "UPDATE quarantine_sessions SET status = 'purged' WHERE session_id = ?1",
+                "UPDATE quarantine_sessions SET status = 'purged' WHERE session_id = ?1 AND status = 'active'",
                 params![session_id],
             )
             .map_err(|e| {
@@ -293,6 +307,98 @@ impl AuditStore {
             })?;
 
         Ok(())
+    }
+
+    pub fn restore(
+        &self,
+        store: &crate::QuarantineStore,
+        actor: &str,
+        id: &str,
+    ) -> Result<atp_core::ExecutionResult, CoreError> {
+        let result = store.restore_session(id)?;
+        let transaction = self
+            .conn
+            .unchecked_transaction()
+            .map_err(crate::guard::io)?;
+        self.mark_quarantine_restored(id)?;
+        self.record(
+            actor,
+            "cleaner.restore_quarantine",
+            id,
+            2,
+            "success",
+            &serde_json::json!({"files_restored":result.files_affected}).to_string(),
+        )?;
+        transaction.commit().map_err(crate::guard::io)?;
+        Ok(result)
+    }
+
+    pub fn purge(
+        &self,
+        store: &crate::QuarantineStore,
+        actor: &str,
+        id: &str,
+        expired_only: bool,
+    ) -> Result<Option<u64>, CoreError> {
+        let Some(bytes) = store.purge(id, expired_only)? else {
+            return Ok(None);
+        };
+        let transaction = self
+            .conn
+            .unchecked_transaction()
+            .map_err(crate::guard::io)?;
+        self.mark_quarantine_purged(id)?;
+        self.record(
+            actor,
+            "cleaner.purge_quarantine",
+            id,
+            3,
+            "success",
+            &serde_json::json!({"bytes_purged":bytes}).to_string(),
+        )?;
+        transaction.commit().map_err(crate::guard::io)?;
+        Ok(Some(bytes))
+    }
+
+    /// Require both clocks (database expiry and manifest age). Unknown or
+    /// interrupted sessions are never automatically purged.
+    pub fn purge_expired(
+        &self,
+        store: &crate::QuarantineStore,
+        actor: &str,
+    ) -> Result<(usize, u64), CoreError> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(crate::guard::io)?
+            .as_secs();
+        let mut count = 0;
+        let mut total = 0;
+        for record in self.list_quarantine_sessions()? {
+            if record.status == "active"
+                && record.expires_at > 0
+                && record.expires_at.cast_unsigned() <= now
+            {
+                match self.purge(store, actor, &record.session_id, true) {
+                    Ok(Some(bytes)) => {
+                        count += 1;
+                        total += bytes;
+                    }
+                    Ok(None) => (),
+                    Err(e) if e.kind == ErrorKind::Safety => {
+                        self.record(
+                            actor,
+                            "cleaner.purge_quarantine",
+                            &record.session_id,
+                            3,
+                            "skipped",
+                            &serde_json::json!({"reason":e.code}).to_string(),
+                        )?;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok((count, total))
     }
 
     pub fn list_quarantine_sessions(&self) -> Result<Vec<QuarantineSessionRecord>, CoreError> {

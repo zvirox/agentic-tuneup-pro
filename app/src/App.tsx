@@ -236,7 +236,7 @@ export default function App() {
 
   const runScan = async () => {
     setScanning(true);
-    announce("Scanning system caches, package orphans, and stale artifacts...");
+    announce("Scanning approved cache directories...");
     try {
       const summary = await cleanerScan();
       setScanSummary(summary);
@@ -314,16 +314,16 @@ export default function App() {
     setCleaning(true);
     announce("Cleaning selected items to quarantine vault...");
     try {
-      const out = await cleanerExecuteClean(Array.from(selectedRuleIds));
+      const out = await cleanerExecuteClean(Array.from(selectedRuleIds), scanSummary?.preview_id);
       if (out.session_id === "none" || out.files_count === 0) {
         triggerToast("Clean notice: No files required cleaning (or selected apps are active).");
         announce("No files required cleaning.");
       } else {
         setRecentSessionId(out.session_id);
         triggerToast(
-          `Cleaned ${formatBytes(out.bytes_freed)} (${out.files_count} files) to Quarantine. Click Undo to restore.`
+          `Staged ${formatBytes(out.bytes_staged)} (${out.files_count} files) to Quarantine. Click Undo to restore.`
         );
-        announce(`Cleaned ${formatBytes(out.bytes_freed)} to quarantine. Instant undo available.`);
+        announce(`Staged ${formatBytes(out.bytes_staged)} to quarantine. Instant undo available.`);
       }
       await runScan();
     } catch (err: unknown) {

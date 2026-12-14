@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 /// Central dispatcher for MCP and Starship JSON-RPC requests.
 pub struct McpDispatcher {
+    previews: atp_cleaner::Previews,
     active_tokens: Arc<RwLock<HashMap<String, CancellationToken>>>,
 }
 
@@ -26,6 +27,7 @@ impl Default for McpDispatcher {
 impl McpDispatcher {
     pub fn new() -> Self {
         Self {
+            previews: atp_cleaner::Previews::default(),
             active_tokens: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -254,9 +256,10 @@ impl McpDispatcher {
             }
         }
 
-        let summary = ParallelScanner::scan_rules(&rules);
+        let summary = self.previews.issue(ParallelScanner::scan_rules(&rules))?;
 
         Ok(serde_json::json!({
+            "previewId":summary.preview_id,
             "totalReclaimableBytes": summary.total_reclaimable_bytes,
             "totalFiles": summary.total_file_count,
             "blockedByRunningApps": summary.blocked_by_running_apps,
@@ -283,8 +286,16 @@ impl McpDispatcher {
 
         let rule_ids_strings: Vec<String> = rule_ids
             .iter()
-            .filter_map(|v| v.as_str().map(|s| s.to_string()))
-            .collect();
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| CoreError::mcp("mcp.invalid_arguments", "Invalid rule ID"))
+            })
+            .collect::<Result<_, _>>()?;
+        let preview = self.previews.take(
+            args["previewId"].as_str().unwrap_or_default(),
+            &rule_ids_strings,
+        )?;
 
         if rule_ids_strings.is_empty() {
             return Err(CoreError::new(
@@ -303,29 +314,33 @@ impl McpDispatcher {
         let output = CleanerExecutor::execute_clean(
             &rule_ids_strings,
             engine.rules(),
+            &preview,
             &q_store,
             &audit_store,
+            "mcp",
         )?;
 
         Ok(serde_json::json!({
             "status": "success",
             "sessionId": output.session_id,
-            "bytesReclaimed": output.bytes_freed,
+            "bytesStaged": output.bytes_staged,
+            "bytesReclaimed":0,
+            "skipped":output.skipped,
             "filesMoved": output.files_count,
             "quarantinePath": output.quarantine_path.to_string_lossy(),
-            "undoAvailable": true,
+            "undoAvailable":output.files_count>0,
         }))
     }
 
     async fn tool_clean_package_cache(
         &self,
-        _args: &serde_json::Value,
+        args: &serde_json::Value,
     ) -> Result<serde_json::Value, CoreError> {
         let engine = RuleEngine::discover_and_load()?;
         let pkg_rule_ids: Vec<serde_json::Value> = engine
             .rules()
             .iter()
-            .filter(|r| r.category == "package_cache" || r.category == "package")
+            .filter(|r| matches!(r.id.as_str(), "pacman-cache" | "apt-archives"))
             .map(|r| serde_json::Value::String(r.id.clone()))
             .collect();
 
@@ -338,7 +353,8 @@ impl McpDispatcher {
             }));
         }
 
-        let clean_args = serde_json::json!({ "ruleIds": pkg_rule_ids });
+        let clean_args =
+            serde_json::json!({ "ruleIds": pkg_rule_ids, "previewId":args["previewId"] });
         self.tool_clean_junk(&clean_args).await
     }
 
@@ -362,18 +378,9 @@ impl McpDispatcher {
         let q_store = QuarantineStore::default_store();
         let audit_store = AuditStore::default_store()?;
 
-        let count = q_store.restore_session(session_id)?;
-
-        let details_json = serde_json::json!({ "files_restored": count }).to_string();
-        let _ = audit_store.record(
-            "mcp",
-            "cleaner.restore_quarantine",
-            session_id,
-            2,
-            "restored",
-            &details_json,
-        );
-
+        let count = audit_store
+            .restore(&q_store, "mcp", session_id)?
+            .files_affected;
         Ok(serde_json::json!({
             "sessionId": session_id,
             "status": "restored",
@@ -388,37 +395,17 @@ impl McpDispatcher {
         let q_store = QuarantineStore::default_store();
         let audit_store = AuditStore::default_store()?;
 
-        let bytes_deleted = if let Some(session_id) = args.get("sessionId").and_then(|v| v.as_str())
-        {
-            let bytes = q_store.purge_session(session_id)?;
-            let details_json = serde_json::json!({ "bytes_deleted": bytes }).to_string();
-            let _ = audit_store.record(
-                "mcp",
-                "cleaner.purge_quarantine",
-                session_id,
-                3,
-                "purged",
-                &details_json,
-            );
-            bytes
-        } else {
-            let count = q_store.purge_expired_sessions(0)?;
-            let details_json = serde_json::json!({ "sessions_purged": count }).to_string();
-            let _ = audit_store.record(
-                "mcp",
-                "cleaner.purge_quarantine_all",
-                "all",
-                3,
-                "purged",
-                &details_json,
-            );
-            count as u64
+        let (count, bytes) = match args.get("sessionId") {
+            Some(v) => {
+                let id = v.as_str().ok_or_else(|| {
+                    CoreError::mcp("mcp.invalid_arguments", "sessionId must be a string")
+                })?;
+                let result = audit_store.purge(&q_store, "mcp", id, false)?;
+                (usize::from(result.is_some()), result.unwrap_or_default())
+            }
+            None => audit_store.purge_expired(&q_store, "mcp")?,
         };
-
-        Ok(serde_json::json!({
-            "purged": true,
-            "bytesDeleted": bytes_deleted,
-        }))
+        Ok(serde_json::json!({"purged":count>0,"sessionsPurged":count,"bytesDeleted":bytes}))
     }
 
     async fn tool_list_processes(
@@ -834,6 +821,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_dispatcher_tool_call_scan_junk() {
+        if !crate::isolated() {
+            return;
+        }
         let dispatcher = McpDispatcher::new();
         let req = JsonRpcRequest {
             jsonrpc: "2.0".into(),
@@ -854,6 +844,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_dispatcher_tool_call_get_audit_log() {
+        if !crate::isolated() {
+            return;
+        }
         let dispatcher = McpDispatcher::new();
         let req = JsonRpcRequest {
             jsonrpc: "2.0".into(),

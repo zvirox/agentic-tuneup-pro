@@ -11,7 +11,7 @@
 //!    than one member are read.
 
 use atp_core::CoreError;
-use atp_safety::ProtectedValidator;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -83,10 +83,7 @@ impl DuplicateFinder {
         let mut bytes_scanned = 0u64;
 
         for root in roots {
-            self.walk(root, &mut |path, size| {
-                if ProtectedValidator::validate(&path).is_err() {
-                    return;
-                }
+            Self::walk(root, &mut |path, size| {
                 files_scanned += 1;
                 bytes_scanned += size;
                 by_size.entry(size).or_default().push(path.clone());
@@ -97,7 +94,7 @@ impl DuplicateFinder {
                         size_bytes: size,
                     });
                 }
-            })?;
+            });
         }
 
         // 2. Only sizes with more than one file can hold duplicates, and only
@@ -111,14 +108,11 @@ impl DuplicateFinder {
         // 3. Hash each candidate, then group by (size, digest).
         let mut by_digest: HashMap<(u64, String), Vec<PathBuf>> = HashMap::new();
         for path in &candidates {
-            let Some(digest) = self.hash_file(path) else {
-                continue;
-            };
-            let Ok(meta) = std::fs::symlink_metadata(path) else {
+            let Some((size, digest)) = Self::hash_file(path) else {
                 continue;
             };
             by_digest
-                .entry((meta.len(), digest))
+                .entry((size, digest))
                 .or_default()
                 .push(path.clone());
         }
@@ -133,7 +127,10 @@ impl DuplicateFinder {
             // Distinct inodes: hard links to one inode are one physical file.
             let mut inode_to_path: HashMap<(u64, u64), Vec<PathBuf>> = HashMap::new();
             for path in &paths {
-                if let Ok(meta) = std::fs::symlink_metadata(path) {
+                if let Ok(meta) = atp_safety::guard::read_guarded(path).and_then(|f| {
+                    f.metadata()
+                        .map_err(|e| CoreError::safety("safety.metadata", e.to_string()))
+                }) {
                     inode_to_path
                         .entry((meta.dev(), meta.ino()))
                         .or_default()
@@ -179,51 +176,22 @@ impl DuplicateFinder {
     }
 
     /// Walks `root` depth-first, calling `visit` for every regular file.
-    fn walk(
-        &self,
-        root: &std::path::Path,
-        visit: &mut dyn FnMut(PathBuf, u64),
-    ) -> Result<(), CoreError> {
-        let Ok(meta) = std::fs::symlink_metadata(root) else {
-            return Ok(());
-        };
-        if meta.is_file() {
-            visit(root.to_path_buf(), meta.len());
-            return Ok(());
-        }
-        if !meta.is_dir() {
-            return Ok(());
-        }
-
-        let Ok(entries) = std::fs::read_dir(root) else {
-            return Ok(());
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            // Never follow symlinks: a loop would scan forever, and a link into
-            // a protected path must not be reachable.
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            if ProtectedValidator::validate(&path).is_err() {
-                continue;
-            }
-            if meta.is_dir() {
-                self.walk(&path, visit)?;
-            } else if meta.is_file() {
-                visit(path, meta.len());
-            }
-        }
-        Ok(())
+    fn walk(root: &std::path::Path, visit: &mut dyn FnMut(PathBuf, u64)) {
+        atp_safety::guard::walk(
+            root,
+            &mut |p, f| {
+                if let Ok(m) = f.metadata() {
+                    visit(p.to_owned(), m.len());
+                }
+            },
+            &mut |_| {},
+        );
     }
 
     /// Streams a file through SHA-256, reading in chunks.
-    fn hash_file(&self, path: &std::path::Path) -> Option<String> {
+    fn hash_file(path: &std::path::Path) -> Option<(u64, String)> {
         use std::io::Read;
-        let mut file = std::fs::File::open(path).ok()?;
+        let mut file = atp_safety::guard::read_guarded(path).ok()?;
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; 64 * 1024];
         loop {
@@ -233,7 +201,10 @@ impl DuplicateFinder {
                 Err(_) => return None,
             }
         }
-        Some(format!("{:x}", hasher.finalize()))
+        Some((
+            file.metadata().ok()?.len(),
+            format!("{:x}", hasher.finalize()),
+        ))
     }
 }
 

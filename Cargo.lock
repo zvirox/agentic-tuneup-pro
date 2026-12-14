@@ -29,6 +29,7 @@ dependencies = [
  "sha2 0.10.9",
  "tauri",
  "tauri-build",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -145,11 +146,11 @@ dependencies = [
  "fastrand",
  "glob",
  "rayon",
- "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "sysinfo",
+ "tempfile",
  "thiserror 2.0.21",
  "toml 0.8.23",
 ]
@@ -180,6 +181,7 @@ dependencies = [
  "sha2 0.10.9",
  "starship-plugin",
  "sysinfo",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -231,12 +233,16 @@ name = "atp-safety"
 version = "0.1.0-beta.4"
 dependencies = [
  "atp-core",
+ "glob",
  "hex",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "thiserror 2.0.21",
+ "toml 0.8.23",
 ]
 
 [[package]]

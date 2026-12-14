@@ -133,23 +133,3 @@ paths = ["~/snap/chromium/common/.cache/chromium/*/Cache/**"]
 requires_closed = ["chromium"]
 risk_tier = 2
 explanation = "Temporary web cache within the Snap sandbox. Rebuilt on the next visit. Passwords are never touched."
-
-[[rule]]
-id = "browsing-history"
-name = "Browsing History"
-category = "browser"
-description = "Local history database listing visited URLs and past downloads"
-paths = ["~/.config/google-chrome/*/History", "~/.config/chromium/*/History", "~/.mozilla/firefox/*/places.sqlite", "~/.config/microsoft-edge/*/History"]
-requires_closed = ["google-chrome", "chrome", "chromium", "chromium-browser", "firefox", "firefox-bin", "microsoft-edge"]
-risk_tier = 2
-explanation = "One database lists visited URLs and previous downloads; clearing it removes both. The downloaded files themselves stay on disk. Quarantined rather than deleted, so restorable. Bookmarks, saved passwords and autofill entries are never touched."
-
-[[rule]]
-id = "session-storage"
-name = "Website Session Storage"
-category = "browser"
-description = "Per-site data stored by web applications between visits"
-paths = ["~/.config/google-chrome/*/Local Storage/leveldb/**", "~/.config/chromium/*/Local Storage/leveldb/**", "~/.config/microsoft-edge/*/Local Storage/leveldb/**", "~/.config/BraveSoftware/Brave-Browser/*/Local Storage/leveldb/**"]
-requires_closed = ["google-chrome", "chrome", "chromium", "chromium-browser", "microsoft-edge", "brave"]
-risk_tier = 2
-explanation = "Session Storage holds in-progress form data and site preferences. Clearing it signs you out of individual sites and may clear unsaved shopping carts. Quarantined, so restorable."

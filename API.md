@@ -117,98 +117,46 @@ Returns the algorithmic 0–100 System Health Score with itemized deductions.
 ### 2.2 Cleaner & Quarantine Subsystem
 
 #### `cmd://cleaner_scan`
-Triggers an asynchronous scan across specified or all active cleaner rule categories.
-* **Payload:**
-  ```json
-  {
-    "categories": ["system", "browser", "package_cache", "dev"]
-  }
-  ```
-* **Success Output:** `{"jobId": "scan_8f3a9e"}`
-* **Events Emitted:** `evt://cleaner/scan_progress` $\to$ `evt://cleaner/scan_complete`
 
-#### `cmd://cleaner_get_active_scan`
-Retrieves the full results tree of the latest completed disk scan.
-* **Payload:** `{}`
-* **Success Output:**
-  ```json
-  {
-    "totalReclaimableBytes": 4509715660,
-    "categories": [
-      {
-        "categoryId": "browser",
-        "displayName": "Web Browsers",
-        "reclaimableBytes": 1415577600,
-        "fileCount": 890,
-        "rules": [
-          {
-            "ruleId": "chrome-cache",
-            "name": "Chrome Cache",
-            "description": "Temporary cached web images and scripts. Chrome rebuilds them as needed.",
-            "requiresClosed": ["google-chrome", "chrome"],
-            "riskTier": 2,
-            "reclaimableBytes": 794820608,
-            "fileCount": 540,
-            "samplePaths": [
-              "/home/zvirox/.cache/google-chrome/Default/Cache/data_0",
-              "/home/zvirox/.cache/google-chrome/Default/Cache/data_1"
-            ]
-          }
-        ]
-      }
-    ]
-  }
-  ```
+Pass an optional `categories` array containing `system`, `browser`, `package_cache` or `app_cache`. The command returns a summary directly. The backend keeps the full candidate list. This example omits the category details.
+
+```json
+{
+  "preview_id": "9a86b0cfb2b64ccbaa16c6da03ad343a",
+  "total_reclaimable_bytes": 4096,
+  "total_file_count": 1,
+  "blocked_by_running_apps": false
+}
+```
+
+Each rule in `categories[].rules` includes `rule_id`, `sample_paths`, `running_apps_blocking` and a `skipped` map of reason codes to counts. One skipped directory can represent an entire tree.
 
 #### `cmd://cleaner_execute_clean`
-Moves selected rule targets into the versioned quarantine store.
-* **Payload:**
-  ```json
-  {
-    "selectedRuleIds": ["chrome-cache", "system-tmp", "stale-node-modules"],
-    "createSnapshot": false
-  }
-  ```
-* **Success Output:**
-  ```json
-  {
-    "sessionId": "q_20261118_104500_8f3a",
-    "status": "quarantined",
-    "bytesFreed": 4509715660,
-    "filesCount": 1420,
-    "quarantinePath": "/home/zvirox/.local/share/agentic-tuneup-pro/quarantine/q_20261118_104500_8f3a"
-  }
-  ```
-* **Errors:** `cleaner.browser_running`, `cleaner.protected_path_violation`.
+
+Send the returned token as `previewId`. Each preview is single-use and expires after ten minutes. Each interface retains up to eight previews. Rescan after an expired or consumed preview. Files added after the scan are excluded. A changed file or a newly protected ancestor disqualifies that file.
+
+```json
+{
+  "previewId": "9a86b0cfb2b64ccbaa16c6da03ad343a",
+  "selectedRuleIds": ["system-thumbnails"]
+}
+```
+
+The result reports `session_id`, `quarantine_path`, `files_count`, `bytes_staged`, `cookies_removed` and `skipped`. A session ID of `none` means no files were staged. Quarantine retains the data until purge. Clients must not deduct staged bytes from disk usage.
 
 #### `cmd://cleaner_restore_quarantine`
-Instant Undo: Atomically restores a quarantined session's files back to original paths.
-* **Payload:**
-  ```json
-  {
-    "sessionId": "q_20261118_104500_8f3a"
-  }
-  ```
-* **Success Output:**
-  ```json
-  {
-    "sessionId": "q_20261118_104500_8f3a",
-    "status": "restored",
-    "filesRestored": 1420
-  }
-  ```
-* **Errors:** `cleaner.session_not_found`, `cleaner.restore_destination_occupied`.
+
+Pass `{"sessionId":"q_123_example"}`. Undo checks the manifest, SHA-256, file mode and destination before restoring. It rejects conflicts and linked parents. An unchanged cookie image produced by the session can be replaced by its original. Resolve conflicts before retrying. Interrupted sessions retain a journal in the session directory. Legacy entries require a safe destination covered by a current built-in rule.
 
 #### `cmd://cleaner_purge_quarantine`
-Permanently deletes quarantined files for a specific session or older than N days.
-* **Payload:**
-  ```json
-  {
-    "sessionId": "q_20261118_104500_8f3a",
-    "signatureToken": "usr_sig_99a8b12"
-  }
-  ```
-* **Success Output:** `{"purged": true, "bytesDeleted": 4509715660}`
+
+Pass `{"sessionId":"q_123_example"}` to permanently purge that session. The return value is the number of bytes purged. A repeated purge returns zero. Startup and `cleaner_purge_expired` require an expired audit record and a finalized, verified manifest at least seven days old. Legacy, pending and restoring sessions are excluded from automatic purge.
+
+#### Cleanup boundaries
+
+Linux cleanup requires descriptor-relative resolution with `openat2` and no-overwrite rename support. The cleaner protects `$HOME/Projects`, recognized project trees, identity stores, credentials and system roots. Set `ATP_PROTECTED_DIRS` to additional colon-separated absolute directories. Custom TOML under `$XDG_CONFIG_HOME/agentic-tuneup-pro/rules` can narrow matches under `~/.cache/thumbnails/` and `~/.cache/atp-custom/`. Use tier 2 with no cookie filter or app locks. Built-in definitions cannot be overridden.
+
+Project artifact cleanup, the general temporary-directory sweep, raw Flatpak runtime removal, browsing history and session storage are disabled. No inactivity interval authorizes project cleanup. The schedule parser only produces a schedule. It does not launch a separate cleaner.
 
 ---
 
@@ -499,14 +447,14 @@ Immediately upon socket connection, Starship Control negotiates capabilities:
         },
         {
           "name": "tuneup.scan_junk",
-          "description": "Scans system, browser, package, and dev caches; returns reclaimable bytes",
+          "description": "Scans approved caches and returns previewId",
           "riskTier": 1,
           "parameters": {
             "type": "object",
             "properties": {
               "categories": {
                 "type": "array",
-                "items": {"type": "string", "enum": ["system", "browser", "package_cache", "dev"]}
+                "items": {"type": "string", "enum": ["system", "browser", "package_cache", "app_cache"]}
               }
             }
           }
@@ -518,12 +466,13 @@ Immediately upon socket connection, Starship Control negotiates capabilities:
           "parameters": {
             "type": "object",
             "properties": {
+              "previewId": {"type": "string"},
               "ruleIds": {
                 "type": "array",
                 "items": {"type": "string"}
               }
             },
-            "required": ["ruleIds"]
+            "required": ["ruleIds", "previewId"]
           }
         },
         {
@@ -593,6 +542,8 @@ Immediately upon socket connection, Starship Control negotiates capabilities:
 
 ### 4.2 Tool Invocation (`tools/call`)
 
+Call `tuneup.scan_junk` first. Supply its `previewId` to `tuneup.clean_junk` or `atp.system.clean_package_cache` on the same dispatcher. The package action needs a scan including `package_cache`. Omitting `sessionId` from `tuneup.purge_quarantine` runs the seven-day retention sweep and reports `sessionsPurged` and `bytesDeleted` separately.
+
 * **Request (Starship Control $\to$ ATP):**
   ```json
   {
@@ -602,7 +553,8 @@ Immediately upon socket connection, Starship Control negotiates capabilities:
     "params": {
       "name": "tuneup.clean_junk",
       "arguments": {
-        "ruleIds": ["chrome-cache", "system-tmp"]
+        "previewId": "9a86b0cfb2b64ccbaa16c6da03ad343a",
+        "ruleIds": ["chrome-cache", "system-thumbnails"]
       },
       "leaseTimeoutMs": 15000
     }
@@ -617,7 +569,8 @@ Immediately upon socket connection, Starship Control negotiates capabilities:
     "result": {
       "status": "success",
       "sessionId": "q_20261118_104500_8f3a",
-      "bytesReclaimed": 2147483648,
+      "bytesStaged": 2147483648,
+      "bytesReclaimed": 0,
       "filesMoved": 642,
       "quarantinePath": "/home/zvirox/.local/share/agentic-tuneup-pro/quarantine/q_20261118_104500_8f3a",
       "undoAvailable": true

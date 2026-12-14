@@ -17,3 +17,6 @@ pub use security::verify_peer_cred;
 pub use server::UnixSocketServer;
 pub use stdio::run_stdio_server;
 pub use tokio_util::sync::CancellationToken;
+
+#[cfg(test)]
+include!("../../test-support/isolated.rs");

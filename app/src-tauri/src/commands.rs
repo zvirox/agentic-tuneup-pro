@@ -1,8 +1,8 @@
 use crate::agent::{AgentConfig, AgentEngine};
 use crate::signals::HealthSignals;
 
-/// How long a quarantined file stays recoverable before it is purged.
-const QUARANTINE_RETENTION_SECS: i64 = 7 * 86400;
+static UI_PREVIEWS: std::sync::LazyLock<atp_cleaner::Previews> =
+    std::sync::LazyLock::new(atp_cleaner::Previews::default);
 
 /// In-flight package plans, so one can be cancelled while it awaits Polkit.
 static ACTIVE_PKG_PLANS: std::sync::LazyLock<
@@ -45,35 +45,56 @@ use std::sync::Arc;
 use tauri::Emitter;
 use tauri::{State, command};
 
+fn ui_scan(categories: Option<Vec<String>>) -> Result<ScanSummary, String> {
+    let engine = RuleEngine::discover_and_load().map_err(|e| e.to_string())?;
+    let rules: Vec<_> = if let Some(cats) = categories {
+        engine
+            .rules()
+            .iter()
+            .filter(|r| cats.contains(&r.category))
+            .cloned()
+            .collect()
+    } else {
+        engine.rules().to_vec()
+    };
+    UI_PREVIEWS
+        .issue(ParallelScanner::scan_rules(&rules))
+        .map_err(|e| e.to_string())
+}
+
+fn ui_clean(
+    selected_rule_ids: Vec<String>,
+    preview_id: Option<String>,
+) -> Result<CleanExecutionOutput, String> {
+    let engine = RuleEngine::discover_and_load().map_err(|e| e.to_string())?;
+    let q_store = QuarantineStore::default_store();
+    let audit_store = AuditStore::default_store().map_err(|e| e.to_string())?;
+
+    let scan = UI_PREVIEWS
+        .take(
+            preview_id.as_deref().unwrap_or_default(),
+            &selected_rule_ids,
+        )
+        .map_err(|e| e.to_string())?;
+    CleanerExecutor::execute_clean(
+        &selected_rule_ids,
+        engine.rules(),
+        &scan,
+        &q_store,
+        &audit_store,
+        "user",
+    )
+    .map_err(|e| e.to_string())
+}
+
 #[command]
 pub async fn cleaner_scan(
     categories: Option<Vec<String>>,
     signals: State<'_, HealthSignals>,
 ) -> Result<ScanSummary, String> {
-    let summary = tokio::task::spawn_blocking(move || -> Result<ScanSummary, String> {
-        let engine = RuleEngine::discover_and_load().map_err(|e| e.to_string())?;
-        let rules: Vec<_> = if let Some(cats) = categories {
-            engine
-                .rules()
-                .iter()
-                .filter(|r| cats.contains(&r.category))
-                .cloned()
-                .collect()
-        } else {
-            engine.rules().to_vec()
-        };
-        let mut summary = ParallelScanner::scan_rules(&rules);
-        // Optimize IPC serialization: clear exhaustive matched_paths array to avoid multi-megabyte payloads.
-        // Frontend receives sample_paths (first 5 samples) for preview in SamplePathsModal.
-        for cat in &mut summary.categories {
-            for r in &mut cat.rules {
-                r.matched_paths.clear();
-            }
-        }
-        Ok(summary)
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+    let summary = tokio::task::spawn_blocking(move || ui_scan(categories))
+        .await
+        .map_err(|e| e.to_string())??;
 
     // Publish the real measurement so the health score scores this host, not a placeholder.
     signals.record_reclaimable_bytes(summary.total_reclaimable_bytes);
@@ -83,18 +104,12 @@ pub async fn cleaner_scan(
 #[command]
 pub async fn cleaner_execute_clean(
     selected_rule_ids: Vec<String>,
+    preview_id: Option<String>,
     signals: State<'_, HealthSignals>,
 ) -> Result<CleanExecutionOutput, String> {
-    let output = tokio::task::spawn_blocking(move || -> Result<CleanExecutionOutput, String> {
-        let engine = RuleEngine::discover_and_load().map_err(|e| e.to_string())?;
-        let q_store = QuarantineStore::default_store();
-        let audit_store = AuditStore::default_store().map_err(|e| e.to_string())?;
-
-        CleanerExecutor::execute_clean(&selected_rule_ids, engine.rules(), &q_store, &audit_store)
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+    let output = tokio::task::spawn_blocking(move || ui_clean(selected_rule_ids, preview_id))
+        .await
+        .map_err(|e| e.to_string())??;
     // The disk changed, so the cached reclaimable figure is stale.
     signals.invalidate_reclaimable_bytes();
     Ok(output)
@@ -122,18 +137,10 @@ pub async fn cleaner_purge_expired() -> Result<usize, String> {
     tokio::task::spawn_blocking(|| {
         let q_store = QuarantineStore::default_store();
         let audit_store = AuditStore::default_store().map_err(|e| e.to_string())?;
-        let purged = q_store
-            .purge_expired_sessions(QUARANTINE_RETENTION_SECS)
-            .map_err(|e| e.to_string())?;
-
-        for session_id in q_store
-            .list_expired_session_ids(QUARANTINE_RETENTION_SECS)
-            .unwrap_or_default()
-        {
-            let _ = audit_store.mark_quarantine_purged(&session_id);
-        }
-
-        Ok(purged)
+        audit_store
+            .purge_expired(&q_store, "user")
+            .map(|(count, _)| count)
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -145,20 +152,15 @@ pub fn purge_expired_quarantine_on_startup() {
         match tokio::task::spawn_blocking(|| {
             let q_store = QuarantineStore::default_store();
             let audit_store = AuditStore::default_store().map_err(|e| e.to_string())?;
-            let purged = q_store
-                .purge_expired_sessions(QUARANTINE_RETENTION_SECS)
-                .map_err(|e| e.to_string())?;
-            for session_id in q_store
-                .list_expired_session_ids(QUARANTINE_RETENTION_SECS)
-                .unwrap_or_default()
-            {
-                let _ = audit_store.mark_quarantine_purged(&session_id);
-            }
-            Ok::<usize, String>(purged)
+            audit_store
+                .purge_expired(&q_store, "startup")
+                .map(|(count, _)| count)
+                .map_err(|e| e.to_string())
         })
         .await
         {
-            Ok(Ok(0)) | Ok(Err(_)) => {}
+            Ok(Ok(0)) => {}
+            Ok(Err(e)) => eprintln!("[ATP] Startup purge skipped: {e}"),
             Ok(Ok(purged)) => {
                 eprintln!("[ATP] Purged {purged} expired quarantine sessions on startup");
             }
@@ -173,20 +175,9 @@ pub async fn cleaner_restore_quarantine(session_id: String) -> Result<ExecutionR
         let q_store = QuarantineStore::default_store();
         let audit_store = AuditStore::default_store().map_err(|e| e.to_string())?;
 
-        let res = q_store
-            .restore_session(&session_id)
-            .map_err(|e| e.to_string())?;
-        let _ = audit_store.mark_quarantine_restored(&session_id);
-        let _ = audit_store.record(
-            "user",
-            "cleaner.restore_quarantine",
-            &session_id,
-            2,
-            "success",
-            &format!("{{\"files_restored\": {}}}", res.files_affected),
-        );
-
-        Ok(res)
+        audit_store
+            .restore(&q_store, "user", &session_id)
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -198,20 +189,10 @@ pub async fn cleaner_purge_quarantine(session_id: String) -> Result<u64, String>
         let q_store = QuarantineStore::default_store();
         let audit_store = AuditStore::default_store().map_err(|e| e.to_string())?;
 
-        let bytes = q_store
-            .purge_session(&session_id)
-            .map_err(|e| e.to_string())?;
-        let _ = audit_store.mark_quarantine_purged(&session_id);
-        let _ = audit_store.record(
-            "user",
-            "cleaner.purge_quarantine",
-            &session_id,
-            3,
-            "success",
-            &format!("{{\"bytes_purged\": {bytes}}}"),
-        );
-
-        Ok(bytes)
+        audit_store
+            .purge(&q_store, "user", &session_id, false)
+            .map(Option::unwrap_or_default)
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -825,7 +806,12 @@ pub async fn diagnostic_apply_fix(
             let cache_rules: Vec<_> = engine
                 .rules()
                 .iter()
-                .filter(|r| CACHE_CATEGORIES.contains(&r.category.as_str()))
+                .filter(|r| {
+                    CACHE_CATEGORIES.contains(&r.category.as_str())
+                        && (r.id.ends_with("-cache")
+                            || matches!(r.id.as_str(), "system-thumbnails" | "apt-archives"))
+                        && !r.preserves_cookies()
+                })
                 .cloned()
                 .collect();
             let cache_rule_ids: Vec<String> = cache_rules.iter().map(|r| r.id.clone()).collect();
@@ -834,20 +820,23 @@ pub async fn diagnostic_apply_fix(
                 return Err("No cache rules are available to clean".to_string());
             }
 
-            let reclaimable = ParallelScanner::scan_rules(&cache_rules).total_reclaimable_bytes;
+            let preview = ParallelScanner::scan_rules(&cache_rules);
+            let reclaimable = preview.total_reclaimable_bytes;
 
             let res = CleanerExecutor::execute_clean(
                 &cache_rule_ids,
                 engine.rules(),
+                &preview,
                 &q_store,
                 &audit_store,
+                "diagnostic",
             )
             .map_err(|e| e.to_string())?;
             signals.invalidate_reclaimable_bytes();
             Ok(format!(
-                "Cleaned {} cache files ({:.2} MB of {} MB reclaimable)",
+                "Staged {} cache files ({:.2} MB of {} MB reclaimable)",
                 res.files_count,
-                res.bytes_freed as f64 / 1_000_000.0,
+                res.bytes_staged as f64 / 1_000_000.0,
                 reclaimable as f64 / 1_000_000.0
             ))
         }
@@ -942,4 +931,124 @@ pub fn voice_stop_capture(session: State<'_, Arc<AudioCaptureSession>>) -> Resul
 pub fn voice_get_status() -> WhisperModelStatus {
     let engine = WhisperEngine::new();
     engine.check_model_status()
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+    use atp_mcp::{JsonRpcRequest, McpDispatcher};
+    use serde_json::json;
+    use std::fs;
+
+    #[tokio::test]
+    async fn tauri_mcp_and_approved_agent_only_stage_the_reviewed_cache() {
+        if !crate::isolated() {
+            return;
+        }
+        let home = atp_safety::guard::home().unwrap();
+        let cache = home.join(".cache/thumbnails");
+        fs::create_dir_all(cache.join("worktree")).unwrap();
+        fs::write(cache.join("worktree/.git"), "gitdir: elsewhere").unwrap();
+        let draft = cache.join("worktree/.env");
+        let valid = cache.join("preview");
+        fs::write(&draft, b"secret").unwrap();
+        fs::write(&valid, b"temp").unwrap();
+        let ids = vec!["system-thumbnails".to_string()];
+        let preview = ui_scan(Some(vec!["system".into()])).unwrap();
+        assert_eq!(preview.total_file_count, 1);
+        assert!(ui_clean(ids.clone(), None).is_err());
+        assert!(
+            ui_clean(vec!["stale-node-modules".into()], None)
+                .unwrap_err()
+                .contains("disabled")
+        );
+        let result = ui_clean(ids.clone(), Some(preview.preview_id.clone())).unwrap();
+        assert_eq!(result.files_count, 1);
+        assert!(!valid.exists());
+        assert!(draft.exists());
+        assert!(ui_clean(ids.clone(), Some(preview.preview_id)).is_err());
+        cleaner_restore_quarantine(result.session_id).await.unwrap();
+        let mcp = Arc::new(McpDispatcher::new());
+        let call = |name: &str, args: serde_json::Value| {
+            mcp.dispatch(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(1)),
+                method: "tools/call".into(),
+                params: json!({"name":name,"arguments":args}),
+            })
+        };
+        assert!(
+            call(
+                "tuneup.clean_junk",
+                json!({"ruleIds":["stale-node-modules"]})
+            )
+            .await
+            .error
+            .is_some()
+        );
+        assert!(
+            call("atp.system.clean_package_cache", json!({}))
+                .await
+                .error
+                .is_some()
+        );
+        let scan = call("tuneup.scan_junk", json!({"categories":["system"]}))
+            .await
+            .result
+            .unwrap();
+        let cleaned = call(
+            "tuneup.clean_junk",
+            json!({"previewId":scan["previewId"],"ruleIds":ids}),
+        )
+        .await
+        .result
+        .unwrap();
+        assert_eq!(cleaned["filesMoved"], 1);
+        assert_eq!(cleaned["bytesStaged"], 4);
+        assert_eq!(cleaned["bytesReclaimed"], 0);
+        assert!(draft.exists());
+        assert_eq!(
+            call("tuneup.purge_quarantine", json!({}))
+                .await
+                .result
+                .unwrap()["sessionsPurged"],
+            0
+        );
+        assert_eq!(
+            call(
+                "tuneup.restore_quarantine",
+                json!({"sessionId":cleaned["sessionId"]})
+            )
+            .await
+            .result
+            .unwrap()["filesRestored"],
+            1
+        );
+        let agent = AgentEngine::new(mcp.clone());
+        let plan = agent
+            .plan_from_prompt("Clean my system caches")
+            .await
+            .unwrap();
+        assert_eq!(plan.total_disk_delta_bytes, 0);
+        fs::write(cache.join("late"), b"new").unwrap();
+        let nonce = agent.issue_approval_nonce(&plan.plan_id, 1).await.unwrap();
+        let response = agent.approve_step(&plan.plan_id, 1, &nonce).await.unwrap();
+        assert_eq!(response["filesMoved"], 1);
+        assert!(cache.join("late").exists());
+        assert_eq!(fs::read(&draft).unwrap(), b"secret");
+        let id = response["sessionId"].as_str().unwrap();
+        assert_eq!(cleaner_purge_quarantine(id.into()).await.unwrap(), 4);
+        assert_eq!(cleaner_purge_quarantine(id.into()).await.unwrap(), 0);
+        let log = AuditStore::default_store()
+            .unwrap()
+            .list_recent(100)
+            .unwrap();
+        assert_eq!(
+            log.iter()
+                .filter(|r| r.action_type == "cleaner.purge_quarantine")
+                .count(),
+            1
+        );
+        assert!(log.iter().all(|r| !r.details_json.contains("secret")));
+    }
 }

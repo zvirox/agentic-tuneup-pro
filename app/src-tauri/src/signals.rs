@@ -143,6 +143,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_refresh_stale_measures_both_inputs() {
+        if !crate::isolated() {
+            return;
+        }
         let signals = HealthSignals::new();
         signals.refresh_stale().await;
 

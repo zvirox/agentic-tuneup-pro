@@ -165,3 +165,6 @@ fn main() {
             }
         });
 }
+
+#[cfg(test)]
+include!("../../../crates/test-support/isolated.rs");
