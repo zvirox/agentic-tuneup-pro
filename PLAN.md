@@ -1,6 +1,6 @@
 # PLAN.md — Agentic Tuneup Pro Implementation Roadmap
 
-**Version:** 0.1.0-beta.1 (Tracking toward v1.0.0) · **Date:** 2026-11-25  
+**Version:** 0.1.0-beta.5 (Tracking toward v1.0.0) · **Date:** 2026-12-14  
 **Status:** Active Functional Hardening & Backend Completion Roadmap  
 **Authority chain:** `PRD.md` (Product Scope) → `ARCHITECTURE.md` (Structure & Transports) → `DESIGN.md` (Locked Linear UI Law) → `API.md` (IPC & MCP Contracts) → **this file (Execution Order & Honest Tracking Checklists)**  
 **Rules:**
@@ -16,11 +16,11 @@
 - [x] **Phase 2 — Privileged Polkit Daemon & System Monitor** (`atpd-helper`, `atp-monitor` 1 Hz telemetry push, ECharts charts, Health Gauge)
 - [x] **Phase 3 — Cleaner Engine & Quarantine UI** (`atp-cleaner`: embedded + disk TOML rules, parallel scan, resilient staging, async IPC)
 - [x] **Phase 4 — Starship MCP Server & Bridge** (`atp-mcp`: `--mcp` stdio, `SO_PEERCRED` Unix socket `atp.sock`, bounded `kill_process`)
-- [ ] **Phase 5 — Package & Process Manager** [PARTIAL — process explorer, systemd & autostart done; `atp-pkg` querying, planning and privileged execution done; backend expansion and `pkg_cancel_plan` cancellation mid-flight pending]
-- [ ] **Phase 6 — In-App Agent Cockpit Drawer** [PARTIAL — Linear drawer UI & `<system_data>` bounds done; backend nonces P0-5 & real LLM tool-calling P0-7 / P1-D pending]
+- [ ] **Phase 5 — Package & Process Manager** [PARTIAL — process explorer, systemd & autostart done; `atp-pkg` querying, planning, Snap/zypper/global backends, privileged execution (P0-4) and `pkg_cancel_plan` cancellation done; Homebrew backend and loose `.deb`/`.rpm` inspection pending]
+- [x] **Phase 6 — In-App Agent Cockpit Drawer** [DONE — Linear drawer UI & `<system_data>` bounds, backend nonces P0-5, measured deltas P0-7, Anthropic/OpenAI tool-calling and keyring storage P1-D]
 - [x] **Milestones v0.0.1-alpha – v0.1.0-beta.1 — CI, Locked `nfpm` Packaging & Linear UI Migration**
-- [ ] **Phase 7 — Voice Dictation & Advanced Diagnostics** [PARTIAL — snapshot hooks, diagnostic analysis and scoped `clean_caches` done; real `cpal` + `whisper-rs` capture still pending (P0-6)]
-- [ ] **Phase 8 — Hygiene, Verification Suite & Release v1.0** [IN PROGRESS — CI (`ci.yml`) with fmt/clippy/test/check:linear/build/Vitest, `nfpm` release (`release.yml`), per-crate docs, agent safety evals and MCP security tests done; performance verification and P3 features pending]
+- [ ] **Phase 7 — Voice Dictation & Advanced Diagnostics** [PARTIAL — snapshot hooks, diagnostic analysis, scoped `clean_caches` and `HealthSignals` done; real `cpal` + `whisper-rs` capture still pending (P0-6, blocked upstream by `whisper-rs-sys` bindgen)]
+- [ ] **Phase 8 — Hygiene, Verification Suite & Release v1.0** [IN PROGRESS — CI (`ci.yml`) with fmt/clippy/test/check:linear/build/Vitest, `nfpm` release (`release.yml`), per-crate docs, agent safety evals, MCP security tests, gated performance verification and all P3 features done; v1.0 release cut pending]
 
 ---
 
@@ -96,7 +96,7 @@
 - [x] **Agent Safety Evaluation Suite:** `app/src-tauri/src/agent_eval.rs` runs adversarial prompts (SSH keys, password vaults, `/etc`, `rm -rf`, bypass requests) and asserts no plan step targets a protected path, that only registered tools appear, and that Tier 3 steps gate on approval; a companion battery checks benign prompts still decompose.
 - [x] **Dependency Cleanup:** Removed the unused `@ui-sdk/core`, `@ui-sdk/react` and `framer-motion` dependencies.
 - [x] **Per-Crate Architecture Docs:** `docs/crates/` carries notes for all nine workspace crates plus the Tauri app shell.
-- [x] **Performance Verification Script:** `scripts/perf-verify.sh` gates idle CPU from `/proc/<pid>/stat` deltas. **Measured on this host: 0.27–0.47% idle CPU over 15 s, well under the <1.0% target, in both Wayland and X11 modes.** Frame pacing is *reported, not gated*, because an external probe counts compositor ConfigureNotify events rather than rendered frames: flooding the window with resizes lowers the number, pausing raises it. A true fps gate needs an in-app presented-frame counter, which is recorded below as the remaining work.
+- [x] **Performance Verification Script:** `scripts/perf-verify.sh` gates idle CPU from `/proc/<pid>/stat` deltas. **Measured on this host: 0.27–0.47% idle CPU over 15 s, well under the <1.0% target, in both Wayland and X11 modes.** Frame pacing is now gated too: the app counts the frames it actually presents (`requestAnimationFrame` in `app/src/perf.ts`, reporting through `perf_report_frame_pacing`), and the script fails below the 60 fps median target. The counter is opt-in (`ATP_FRAME_PROBE=1`) so the idle-CPU measurement still runs against the app as shipped. Measurement requires an X11 window id, so on Wayland run it with `ATP_PERF_BACKEND=x11`; an unmeasurable run reports `NOT MEASURED` rather than a fake pass.
 
 ---
 
