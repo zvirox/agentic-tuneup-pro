@@ -47,17 +47,17 @@ ATP operates with a dual identity:
 - **Audit Trail:** Local SQLite WAL ledger at `$XDG_DATA_HOME/agentic-tuneup-pro/audit.db` (`0600` permissions).
 
 ### 3.2 Package & Process Management (`atp-pkg`, `atp-procs`, `atpd-helper`)
-- **Packages:** Live detection and inspection across Flatpak, native (`pacman`/`apt`/`dnf`), and AppImage (`PackageManagerManager`). Real D-Bus execution wiring via `atpd-helper` is tracked in Phase 5.
+- **Packages:** Live detection and inspection across native (`apt`/`dnf`/`zypper`/`pacman`), Flatpak, Snap, AppImage and user-level `cargo`/`npm`/`pipx` installs (`PackageManagerManager`). Mutations run through the Polkit-guarded `in.zvirox.AgenticTuneupHelper` daemon via `zbus`, with a Tier 3 pre-change snapshot, an audit row, and a cancellable in-flight plan (`pkg_cancel_plan`). User-level installs are listed but never executed as root.
 - **Processes & Services:** Live process grouping, tree signal termination (`SIGTERM` / `SIGKILL` with `pid > 1 && pid <= i32::MAX` bounds and critical-process guards), systemd unit control via `zbus`, and XDG autostart toggles.
 
 ### 3.3 Telemetry, Diagnostics & Snapshots (`atp-monitor`, `atp-safety`)
 - **Telemetry:** 1.0 Hz sampling loop pushing CPU, memory, disk I/O, network throughput, and thermal readings via `evt://telemetry/tick`.
-- **Health Score & Slowdown Diagnostics:** Algorithmic health calculation (`0–100`) and `"Why is my PC slow?"` multi-vector bottleneck advisor. *(Pending P1-C: wiring real scanned junk bytes and pending update totals into `HealthScore::calculate`; P0-8: category-scoping `clean_caches` remediation with preview.)*
+- **Health Score & Slowdown Diagnostics:** Algorithmic health calculation (`0–100`) and `"Why is my PC slow?"` multi-vector bottleneck advisor. `HealthSignals` feeds real scanned junk bytes and pending update totals into `HealthScore::calculate` (P1-C), and the `clean_caches` remediation is scoped to regenerable `system`/`browser`/`package_cache` categories only (P0-8).
 - **Filesystem Snapshots:** Auto-detection and creation hooks for **Timeshift**, **Snapper**, and **Btrfs** subvolumes.
 
 ### 3.4 Agent Cockpit & Voice (`agent.rs`, `atp-voice`)
-- **In-App Drawer:** Collapsible right-side cockpit drawer (`Ctrl + Shift + A`), `<system_data>` prompt-injection containment, and Task Sheet previews. *(Pending P0-5/P0-7/P1-D: backend-issued single-use cryptographic approval nonces, live scan delta calculation, real LLM tool-calling parsing, and keyring secret storage.)*
-- **Voice Dictation:** Currently operates as a simulated **Voice Preview** workflow in UI; native `cpal` audio capture + `whisper-rs` (`ggml-base.en`) offline transcription is tracked in Phase 7.
+- **In-App Drawer:** Collapsible right-side cockpit drawer (`Ctrl + Shift + A`), `<system_data>` prompt-injection containment, and Task Sheet previews. Approvals require a backend-issued single-use nonce (32 chars, 300 s TTL, bound to one plan step); disk deltas are measured from live scans rather than hardcoded; Ollama replies are schema-validated and Anthropic/OpenAI tool-calling is supported; API keys are stored in the Secret Service via `keyring` and redacted from `agent_get_config`.
+- **Voice Dictation:** Still a simulated **Voice Preview** workflow in the UI — `atp-voice` has no `cpal` or `whisper-rs` dependency yet, and `WhisperEngine::transcribe` fails loudly without a model instead of inventing text. Real offline transcription (P0-6) is blocked upstream by `whisper-rs-sys` bindgen failures across 0.12.0–0.14.4.
 
 ---
 
@@ -78,10 +78,10 @@ ATP operates with a dual identity:
 | **Phase 2** | `atpd-helper` daemon, `atp-monitor` telemetry, Health Score & Charts | **Done** (13 `atp-monitor` + 9 `atpd-helper` unit tests passing) |
 | **Phase 3** | `atp-cleaner` parallel scanner, embedded rules, CategoryTree & Undo | **Done** (7 unit tests passing, async non-blocking IPC) |
 | **Phase 4** | `atp-mcp` bridge (`SO_PEERCRED`, `--mcp` stdio, bounded `kill_process`) | **Done** (14 unit tests passing; P0-2 bounds & audit fixed) |
-| **Phase 5** | `atp-pkg` & `atp-procs` | **Partial** (`atp-procs` complete; `atp-pkg` querying done, D-Bus execution pending P0-4/P1-A) |
-| **Phase 6** | In-App Agent Drawer & Safety Gates | **Partial** (UI/drawer & prompt wrapping done; backend nonces P0-5, real LLM tool-calling P0-7/P1-D pending) |
-| **Phase 7** | Diagnostics, Snapshots & Voice Dictation | **Partial** (Snapshot hooks & diagnostics done; category-scoped `clean_caches` P0-8 and `cpal`+`whisper-rs` P0-6/P1-D pending) |
-| **Phase 8** | CI, Distro Packaging, Crate Docs & Release v1.0 | **In Progress** (CI & `nfpm` locked pipeline done; crate docs, evals, benchmarks, v1.0 pending) |
+| **Phase 5** | `atp-pkg` & `atp-procs` | **Partial** (`atp-procs` complete; `atp-pkg` querying, planning, Snap/zypper/global backends, real D-Bus execution P0-4 and `pkg_cancel_plan` done; Homebrew and loose `.deb`/`.rpm` inspection pending) |
+| **Phase 6** | In-App Agent Drawer & Safety Gates | **Done** (drawer & prompt wrapping, backend nonces P0-5, measured deltas P0-7, Anthropic/OpenAI tool-calling and keyring storage P1-D) |
+| **Phase 7** | Diagnostics, Snapshots & Voice Dictation | **Partial** (Snapshot hooks, diagnostics, category-scoped `clean_caches` P0-8 and `HealthSignals` P1-C done; `cpal`+`whisper-rs` voice P0-6 pending, blocked upstream) |
+| **Phase 8** | CI, Distro Packaging, Crate Docs & Release v1.0 | **In Progress** (CI & `nfpm` locked pipeline, per-crate docs, agent safety evals, MCP security tests and gated idle-CPU/frame-pacing benchmarks done; v1.0 release cut pending) |
 
 ---
 

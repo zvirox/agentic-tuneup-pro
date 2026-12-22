@@ -146,20 +146,21 @@ agentic-tuneup-pro/
 ### 5.1 Safety & Quarantine (`atp-safety`, `atp-cleaner`) — Operational
 - **Protected Boundary:** Component-aware OS root matching (`/dev` no longer blocks `/developer`) + symlink/traversal canonicalization (`ProtectedValidator::validate`).
 - **IPC Serialization Optimization:** `cleaner_scan` strips massive `matched_paths` vectors before crossing IPC, returning concise `sample_paths` previews.
-- **Pending P1-B:** Browser cookies/history rules, multi-browser profile discovery (Edge, Opera, Vivaldi, Flatpak/Snap profiles), cookie keep-list, and automatic 7-day startup purge.
+- **Browser Data & Retention (P1-B, done):** `rules/browser_data.toml` covers cookies, history, session storage and download history for Chromium, Edge, Opera, Vivaldi and their Flatpak/Snap profiles. `CleanerRule::keep_domains` feeds `cookie_filter::filter_cookie_database`, which prunes only out-of-scope hosts and backs the database up first so Undo restores it byte for byte. Quarantine auto-expires after 7 days via `purge_expired_quarantine_on_startup` (once per launch) and the `cleaner_purge_expired` command.
 
 ### 5.2 MCP Bridge (`atp-mcp`) — Operational (Bounded)
 - `tuneup.kill_process` rejects `pid <= 1 || pid > i32::MAX as u32`, delegates to `ProcessManager::send_signal`, and writes an SQLite audit row.
-- `tuneup.remove_packages` and `tuneup.purge_orphans` currently return `"prepared"` until the P1-A D-Bus package execution bridge is connected.
+- `tuneup.remove_packages` and `tuneup.purge_orphans` prepare token-bound plans; `tuneup.execute_package_plan` executes one only when an approval token is presented, and is refused without it (advertised at Tier 3).
 
-### 5.3 Package Operations (`atp-pkg`, `atpd-helper`) — Querying Done / Execution Pending
-- Discovery and orphan enumeration work natively (`flatpak`, `pacman`, `apt`, `dnf`, `AppImage`).
-- `AppsView` clearly marks action plans as preview-only until P0-4 / P1-A connects the `zbus` client to `in.zvirox.AgenticTuneupHelper`.
+### 5.3 Package Operations (`atp-pkg`, `atpd-helper`) — Operational
+- **Discovery:** Native backends for `apt`, `dnf`, `zypper`, `pacman`, plus `flatpak`, `snap` and `appimage`. User-level installs (`cargo install`, `npm -g`, `pipx`) are listed through `atp-pkg::global`; execution for them is deliberately refused, because running a user-level install as root would write into root's home.
+- **Privileged Execution (P0-4, done):** `PrivilegedHelper` (`zbus`) calls `in.zvirox.AgenticTuneupHelper` on the system bus. `pkg_execute_plan` verifies the plan token against the plan the user reviewed, snapshots the filesystem for Tier 3, audits the outcome, and errors honestly when the helper is down. `pkg_cancel_plan` registers a `CancellationToken` in `ACTIVE_PKG_PLANS` and emits `evt://pkg/plan_started|plan_progress|plan_completed|plan_failed`.
+- **Still pending:** a Homebrew backend and inspection of loose `.deb`/`.rpm` files.
 
-### 5.4 Agent Cockpit & Voice (`agent.rs`, `atp-voice`) — UI Ready / Backend Hardening Pending
-- **Pending P0-5:** Replace frontend-generated `usr_sig_*` token prefix check with backend-generated, single-use, 5-minute expiry cryptographic nonces.
-- **Pending P0-7 / P1-D:** Replace hardcoded plan disk deltas and keyword fallback with live scan sums, structured LLM tool calling, and keyring API-key storage.
-- **Pending P0-6 / P1-D:** `atp-voice` currently uses a simulated preview buffer (`Voice (Preview)` in UI) until `cpal` microphone capture and `whisper-rs` inference are integrated.
+### 5.4 Agent Cockpit & Voice (`agent.rs`, `atp-voice`) — Agent Operational / Voice Pending
+- **Approval Nonces (P0-5, done):** `agent_issue_approval_nonce` mints a random 32-character single-use nonce per `(plan, step)` with a 300-second TTL; it is consumed on approval, bound to its step, never replayable, and dropped when the plan is replaced or aborted. Resolved steps cannot be re-approved.
+- **Honest Deltas & LLM Planning (P0-7 / P1-D, done):** `attach_measured_deltas` measures `clean_junk` steps from a real `tuneup.scan_junk` and `purge_orphans` steps from a real `tuneup.list_orphans`; the hardcoded `~4.2 GB` strings are gone. Ollama replies are parsed as schema-validated JSON, and Anthropic/OpenAI tool-calling adapters run through `decompose_with_cloud_provider`. API keys live in the Secret Service via `keyring` (`secrets.rs`) and are redacted from `agent_get_config`. Unusable replies fall back to the heuristic planner.
+- **Pending P0-6 (voice):** `atp-voice` has no `cpal` or `whisper-rs` dependency yet, so capture is a simulated buffer and the UI labels the path **Voice (Preview)**. `WhisperEngine::transcribe` fails loudly without a model rather than inventing text; canned strings exist only in the explicitly named `preview_utterance_for_duration`. Real offline inference is blocked upstream: three `whisper-rs` releases (0.12.0, 0.13.2, 0.14.4) fail in `whisper-rs-sys` bindgen output on this toolchain.
 
 ---
 
