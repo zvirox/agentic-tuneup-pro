@@ -62,6 +62,10 @@ const MIN_DUPLICATE_BYTES: u64 = 4 * 1024;
 const LARGE_FILE_BYTES: u64 = 200 * 1024 * 1024;
 /// Cap on how many large files are reported.
 const MAX_LARGE_FILES: usize = 100;
+/// Bounds so pointing the finder at a whole filesystem cannot run (and
+/// allocate) without limit inside a Tauri command.
+const MAX_FILES_SCANNED: usize = 500_000;
+const MAX_HASH_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 
 pub struct DuplicateFinder;
 
@@ -81,10 +85,15 @@ impl DuplicateFinder {
         let mut large_files = Vec::new();
         let mut files_scanned = 0usize;
         let mut bytes_scanned = 0u64;
+        let mut too_many_files = false;
 
         for root in roots {
             Self::walk(root, &mut |path, size| {
                 files_scanned += 1;
+                if files_scanned > MAX_FILES_SCANNED {
+                    too_many_files = true;
+                    return;
+                }
                 bytes_scanned += size;
                 by_size.entry(size).or_default().push(path.clone());
 
@@ -97,6 +106,13 @@ impl DuplicateFinder {
             });
         }
 
+        if too_many_files {
+            return Err(CoreError::cleaner(
+                "cleaner.scan_too_large",
+                "The duplicate scan stopped after 500,000 files. Narrow the selected folders and try again.",
+            ));
+        }
+
         // 2. Only sizes with more than one file can hold duplicates, and only
         //    above the floor, so the hash pass reads as little as possible.
         let candidates: Vec<PathBuf> = by_size
@@ -107,10 +123,15 @@ impl DuplicateFinder {
 
         // 3. Hash each candidate, then group by (size, digest).
         let mut by_digest: HashMap<(u64, String), Vec<PathBuf>> = HashMap::new();
+        let mut hashed_bytes = 0u64;
         for path in &candidates {
             let Some((size, digest)) = Self::hash_file(path) else {
                 continue;
             };
+            hashed_bytes += size;
+            if hashed_bytes > MAX_HASH_BYTES {
+                break;
+            }
             by_digest
                 .entry((size, digest))
                 .or_default()

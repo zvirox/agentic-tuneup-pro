@@ -53,5 +53,13 @@ pub fn verify_peer_cred<T: AsRawFd>(stream: &T) -> Result<u32, CoreError> {
 
 #[cfg(not(target_os = "linux"))]
 pub fn verify_peer_cred<T: AsRawFd>(_stream: &T) -> Result<u32, CoreError> {
-    Ok(0)
+    // Fail closed: without SO_PEERCRED there is no peer identity to check,
+    // and silently trusting every local process would defeat the gate.
+    Err(CoreError::new(
+        ErrorKind::Mcp,
+        "mcp.peercred_unsupported",
+        false,
+        "Peer credential verification (SO_PEERCRED) is unavailable on this platform; refusing the connection.",
+        None,
+    ))
 }

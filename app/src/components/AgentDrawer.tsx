@@ -218,13 +218,29 @@ export function AgentDrawer({
     if (!activePlan) return;
     setExecuting(true);
     try {
+      // Only Tier 1 (read-only) steps may run in bulk. Tier 2/3 steps each
+      // need their own explicit approval in their card — minting nonces
+      // for every pending step here turned "execute all" into an
+      // auto-approve-all bypass of the human gate.
+      let executed = 0;
+      let needsApproval = 0;
       for (const step of activePlan.steps) {
-        if (step.status === "pending" || step.status === "waiting_approval") {
-          const nonce = await agentIssueApprovalNonce(activePlan.plan_id, step.step_index);
-          await agentApproveStep(activePlan.plan_id, step.step_index, nonce);
+        if (step.status !== "pending" && step.status !== "waiting_approval") {
+          continue;
         }
+        if (step.risk_tier !== 1) {
+          needsApproval += 1;
+          continue;
+        }
+        const nonce = await agentIssueApprovalNonce(activePlan.plan_id, step.step_index);
+        await agentApproveStep(activePlan.plan_id, step.step_index, nonce);
+        executed += 1;
       }
-      onTriggerToast("All approved steps executed");
+      onTriggerToast(
+        needsApproval > 0
+          ? `Executed ${executed} safe step(s); ${needsApproval} step(s) still need individual approval.`
+          : "All approved steps executed"
+      );
       const updated = await agentGetActivePlan();
       setActivePlan(updated);
     } catch (err: unknown) {
@@ -513,6 +529,11 @@ export function AgentDrawer({
               <div className="text-xs text-[var(--text-muted)] line-clamp-2 font-sans">
                 "{activePlan.user_intent}"
               </div>
+              {activePlan.planner_fallback && (
+                <div className="text-[11px] text-amber">
+                  The configured AI planner was unavailable; this plan came from the offline planner.
+                </div>
+              )}
             </LinearCard>
 
             <div className="space-y-2.5">
@@ -520,7 +541,6 @@ export function AgentDrawer({
                 <PlanStepCard
                   key={step.step_id}
                   step={step}
-                  planId={activePlan.plan_id}
                   onApprove={handleApprove}
                   onReject={handleReject}
                   executing={executing}

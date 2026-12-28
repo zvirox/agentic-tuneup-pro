@@ -8,6 +8,5 @@
 *.sock
 .DS_Store
 
-# /brag video deliverables; the .hyperframes dir is render cache
-brag-output/composition/.hyperframes/
-brag-output/composition/node_modules/
+# /brag render output is a local deliverable, not source; never track it.
+brag-output/

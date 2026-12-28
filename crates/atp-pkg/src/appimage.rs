@@ -1,6 +1,6 @@
 use crate::backend::{PackageBackend, PackageInfo, PackagePlan, PackageUpdate};
 use async_trait::async_trait;
-use atp_core::{CoreError, RiskTier};
+use atp_core::{CoreError, ErrorKind, RiskTier};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -18,12 +18,15 @@ impl AppImageBackend {
     }
 
     pub fn scan_directories() -> Vec<PathBuf> {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-        vec![
-            PathBuf::from(&home).join("Applications"),
-            PathBuf::from(&home).join(".local/bin"),
-            PathBuf::from("/opt"),
-        ]
+        // Without `HOME` there are no user AppImage dirs to scan; never
+        // fall back to scanning `/tmp`.
+        let mut dirs = vec![PathBuf::from("/opt")];
+        if let Ok(home) = std::env::var("HOME") {
+            let home = PathBuf::from(home);
+            dirs.push(home.join("Applications"));
+            dirs.push(home.join(".local/bin"));
+        }
+        dirs
     }
 
     pub fn is_appimage_file(path: &Path) -> bool {
@@ -32,6 +35,24 @@ impl AppImageBackend {
         } else {
             false
         }
+    }
+
+    /// Extracts the executable from a desktop-entry `Exec=` value, skipping
+    /// an `env` wrapper and its assignments, option flags, and surrounding
+    /// quotes (Exec lines are a mini-language: `env FOO=1 "/path/My App.AppImage" %U`).
+    pub fn parse_exec_target(exec: &str) -> &str {
+        let mut tokens = exec.split_whitespace().peekable();
+        if tokens.peek().is_some_and(|t| *t == "env") {
+            tokens.next();
+            while tokens
+                .peek()
+                .is_some_and(|t| t.contains('=') && !t.contains('/'))
+            {
+                tokens.next();
+            }
+        }
+        let first = tokens.next().unwrap_or("");
+        first.trim_matches('"').trim_matches('\'')
     }
 }
 
@@ -46,7 +67,12 @@ impl PackageBackend for AppImageBackend {
     }
 
     fn is_available(&self) -> bool {
-        Self::scan_directories().iter().any(|d| d.exists())
+        // `/opt` (or `~/Applications`) existing says nothing about
+        // AppImages: require an actual `.AppImage` file in a scan dir.
+        Self::scan_directories().iter().any(|dir| {
+            fs::read_dir(dir)
+                .is_ok_and(|entries| entries.flatten().any(|e| Self::is_appimage_file(&e.path())))
+        })
     }
 
     async fn search(&self, query: &str) -> Result<Vec<PackageInfo>, CoreError> {
@@ -110,7 +136,9 @@ impl PackageBackend for AppImageBackend {
 
     async fn audit_orphans(&self) -> Result<Vec<PackageInfo>, CoreError> {
         // Check for orphaned desktop entries in ~/.local/share/applications whose AppImage target is gone
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+        let Ok(home) = std::env::var("HOME") else {
+            return Ok(Vec::new());
+        };
         let apps_dir = PathBuf::from(home).join(".local/share/applications");
         let mut orphans = Vec::new();
 
@@ -122,8 +150,7 @@ impl PackageBackend for AppImageBackend {
                         if let Ok(content) = fs::read_to_string(&p) {
                             for line in content.lines() {
                                 if let Some(exec) = line.strip_prefix("Exec=") {
-                                    let target_binary =
-                                        exec.split_whitespace().next().unwrap_or("");
+                                    let target_binary = Self::parse_exec_target(exec);
                                     if target_binary.ends_with(".AppImage")
                                         || target_binary.ends_with(".appimage")
                                     {
@@ -150,14 +177,23 @@ impl PackageBackend for AppImageBackend {
         Ok(orphans)
     }
 
-    async fn prepare_install(&self, _package_id: &str) -> Result<PackagePlan, CoreError> {
+    async fn prepare_install(&self, package_id: &str) -> Result<PackagePlan, CoreError> {
+        if package_id.trim().is_empty() {
+            return Err(CoreError::new(
+                ErrorKind::Pkg,
+                "pkg.invalid_package",
+                false,
+                "AppImage install requires the AppImage path to install.",
+                None,
+            ));
+        }
         let plan_id = format!("pkg_plan_install_{}", fastrand::u32(..));
         Ok(PackagePlan {
             plan_id,
             action_type: "install".into(),
             risk_tier: RiskTier::Tier2Reversible,
-            target_package: "appimage".into(),
-            affected_packages: vec![],
+            target_package: package_id.to_string(),
+            affected_packages: vec![package_id.to_string()],
             download_bytes: 0,
             disk_delta_bytes: 0,
             requires_polkit: false,
@@ -167,9 +203,11 @@ impl PackageBackend for AppImageBackend {
     async fn prepare_remove(&self, package_id: &str) -> Result<PackagePlan, CoreError> {
         let plan_id = format!("pkg_plan_remove_{}", fastrand::u32(..));
         let path = PathBuf::from(package_id);
-        let size = fs::metadata(&path)
-            .map(|m| m.len() as i64)
-            .unwrap_or(100_000_000);
+        // Unknown size stays unknown (0); never invent a 100 MB reclaim.
+        let size = fs::metadata(&path).map(|m| m.len() as i64).unwrap_or(0);
+        // An AppImage under a system root (`/opt/…`) needs root to remove;
+        // one in the user's own directories does not.
+        let requires_polkit = path.starts_with("/opt");
 
         Ok(PackagePlan {
             plan_id,
@@ -179,7 +217,7 @@ impl PackageBackend for AppImageBackend {
             affected_packages: vec![package_id.to_string()],
             download_bytes: 0,
             disk_delta_bytes: -size,
-            requires_polkit: false,
+            requires_polkit,
         })
     }
 
@@ -219,5 +257,22 @@ mod tests {
         assert!(!AppImageBackend::is_appimage_file(Path::new(
             "/usr/bin/python3"
         )));
+    }
+
+    #[test]
+    fn test_parse_exec_target_skips_env_and_quotes() {
+        assert_eq!(
+            AppImageBackend::parse_exec_target("/home/u/Applications/MyApp.AppImage %U"),
+            "/home/u/Applications/MyApp.AppImage"
+        );
+        assert_eq!(
+            AppImageBackend::parse_exec_target("env FOO=1 BAR=2 /opt/App.AppImage"),
+            "/opt/App.AppImage"
+        );
+        assert_eq!(
+            AppImageBackend::parse_exec_target("\"/home/u/My"),
+            "/home/u/My"
+        );
+        assert_eq!(AppImageBackend::parse_exec_target(""), "");
     }
 }

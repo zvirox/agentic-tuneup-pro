@@ -9,6 +9,31 @@ static ACTIVE_PKG_PLANS: std::sync::LazyLock<
     tokio::sync::Mutex<std::collections::HashMap<String, tokio_util::sync::CancellationToken>>,
 > = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(std::collections::HashMap::new()));
 
+/// Plans prepared via `pkg_prepare_action`, keyed by their (unguessable)
+/// plan id, which the UI presents back as the execution token. Execution
+/// requires a live entry matching the requested action/backend/package
+/// exactly, and consumes it: a fabricated or replayed token cannot
+/// authorize a package mutation. (Previously the token was optional and,
+/// when present, a deterministic hash of public fields.)
+struct PreparedPkgPlan {
+    action_type: String,
+    backend_id: String,
+    package_id: String,
+    expires: std::time::Instant,
+}
+
+static PREPARED_PKG_PLANS: std::sync::LazyLock<
+    tokio::sync::Mutex<std::collections::HashMap<String, PreparedPkgPlan>>,
+> = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Short-TTL caches so polling commands don't redo full system scans.
+static UPDATES_BRIEF_CACHE: std::sync::LazyLock<
+    tokio::sync::Mutex<Option<(std::time::Instant, String, Vec<UpdateBrief>)>>,
+> = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(None));
+static TREEMAP_CACHE: std::sync::LazyLock<
+    tokio::sync::Mutex<Option<(std::time::Instant, TreemapNode)>>,
+> = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(None));
+
 /// Outcome of an executed package plan, for the UI and the audit trail.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecutionReport {
@@ -40,7 +65,6 @@ use atp_safety::{
 };
 use atp_voice::{AudioCaptureSession, WhisperEngine, WhisperModelStatus};
 use serde::{Deserialize, Serialize};
-use sha2::Digest;
 use std::sync::Arc;
 use tauri::Emitter;
 use tauri::{State, command};
@@ -306,10 +330,27 @@ pub async fn pkg_prepare_action(
     package_id: String,
 ) -> Result<PackagePlan, String> {
     let manager = PackageManagerManager::new();
-    manager
+    let plan = manager
         .prepare_action(&action_type, &backend_id, &package_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+
+    // Register the prepared plan so `pkg_execute_plan` can require the
+    // exact reviewed action/backend/package with a live, single-use token.
+    {
+        let mut prepared = PREPARED_PKG_PLANS.lock().await;
+        prepared.retain(|_, p| p.expires > std::time::Instant::now());
+        prepared.insert(
+            plan.plan_id.clone(),
+            PreparedPkgPlan {
+                action_type,
+                backend_id,
+                package_id,
+                expires: std::time::Instant::now() + std::time::Duration::from_secs(600),
+            },
+        );
+    }
+    Ok(plan)
 }
 
 #[command]
@@ -320,24 +361,32 @@ pub async fn pkg_execute_plan(
     plan_token: Option<String>,
     app: tauri::AppHandle,
 ) -> Result<ExecutionReport, String> {
+    // Execution requires the live prepared-plan token: present, unexpired,
+    // and bound to exactly this action/backend/package. The entry is
+    // consumed on presentation, so tokens are single-use.
+    let token = plan_token.ok_or_else(|| {
+        "A prepared plan token is required to execute a package action".to_string()
+    })?;
+    let prepared = {
+        let mut guard = PREPARED_PKG_PLANS.lock().await;
+        guard.remove(&token)
+    }
+    .ok_or_else(|| "Plan token is invalid, expired, or already used".to_string())?;
+    if prepared.expires <= std::time::Instant::now() {
+        return Err("Plan token has expired; review the plan again".to_string());
+    }
+    if prepared.action_type != action_type
+        || prepared.backend_id != backend_id
+        || prepared.package_id != package_id
+    {
+        return Err("Plan does not match the plan you reviewed".to_string());
+    }
+
     let manager = PackageManagerManager::new();
     let plan = manager
         .prepare_action(&action_type, &backend_id, &package_id)
         .await
         .map_err(|e| e.to_string())?;
-
-    // The plan token binds execution to the plan the user reviewed.
-    if let Some(token) = plan_token {
-        let expected = format!(
-            "plan_{:x}",
-            sha2::Sha256::digest(
-                format!("{}|{}|{}", action_type, backend_id, package_id).as_bytes()
-            )
-        );
-        if token != expected {
-            return Err("Plan does not match the plan you reviewed".to_string());
-        }
-    }
 
     // Register this run so it can be cancelled, and tell the UI it started.
     let cancel_token = {
@@ -359,11 +408,28 @@ pub async fn pkg_execute_plan(
 
         if plan.risk_tier == atp_core::RiskTier::Tier3Destructive {
             let _ = app.emit("evt://pkg/plan_progress", &format!("{}: snapshot", plan.plan_id));
-            if let Ok(record) = SnapshotManager::create_pre_change_snapshot(
+            // Fail closed: a Tier 3 change without a restore point does not
+            // proceed. (Previously a failed/absent snapshot was ignored and
+            // the destructive action ran anyway.)
+            match SnapshotManager::create_pre_change_snapshot(
                 &format!("ATP pre-change snapshot before {} {}", action_type, package_id),
                 None,
             ) {
-                eprintln!("[ATP] Pre-change snapshot created: {} via {}", record.id, record.provider);
+                Ok(record) if record.success => {
+                    eprintln!("[ATP] Pre-change snapshot created: {} via {}", record.id, record.provider);
+                }
+                Ok(record) => {
+                    return Err(format!(
+                        "Pre-change snapshot did not succeed ({}), so this Tier 3 change was not executed.",
+                        record.output_or_error
+                    ));
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "A pre-change snapshot is required before this Tier 3 change but is unavailable: {}",
+                        e.user_message
+                    ));
+                }
             }
         }
 
@@ -385,10 +451,29 @@ pub async fn pkg_execute_plan(
     // The run is over either way, so drop its cancel token.
     ACTIVE_PKG_PLANS.lock().await.remove(&plan.plan_id);
 
+    let audit_tier = match plan.risk_tier {
+        atp_core::RiskTier::Tier1Safe => 1,
+        atp_core::RiskTier::Tier2Reversible => 2,
+        atp_core::RiskTier::Tier3Destructive => 3,
+    };
+
     let outcome = match result {
         Ok(outcome) => outcome,
         Err(e) => {
             let _ = app.emit("evt://pkg/plan_failed", &format!("{}: {}", plan.plan_id, e));
+            // Record the failure too; the original error still returns.
+            if let Ok(audit_store) = AuditStore::default_store() {
+                if let Err(audit_err) = audit_store.record(
+                    "user",
+                    &format!("pkg.{action_type}"),
+                    &package_id,
+                    audit_tier,
+                    "failure",
+                    &serde_json::json!({ "backend": backend_id, "error": e }).to_string(),
+                ) {
+                    eprintln!("[ATP] Could not audit failed package plan: {audit_err}");
+                }
+            }
             return Err(e);
         }
     };
@@ -396,18 +481,18 @@ pub async fn pkg_execute_plan(
     let _ = app.emit("evt://pkg/plan_completed", &plan.plan_id);
 
     let audit_store = AuditStore::default_store().map_err(|e| e.to_string())?;
-    let _ = audit_store.record(
+    if let Err(audit_err) = audit_store.record(
         "user",
         &format!("pkg.{action_type}"),
         &package_id,
-        match plan.risk_tier {
-            atp_core::RiskTier::Tier1Safe => 1,
-            atp_core::RiskTier::Tier2Reversible => 2,
-            atp_core::RiskTier::Tier3Destructive => 3,
-        },
+        audit_tier,
         "success",
         &serde_json::json!({ "backend": backend_id, "output": outcome.output }).to_string(),
-    );
+    ) {
+        // The mutation already happened; surface the audit failure loudly
+        // rather than discarding it, but do not misreport the outcome.
+        eprintln!("[ATP] Package action executed but audit record failed: {audit_err}");
+    }
 
     Ok(ExecutionReport {
         plan_id: plan.plan_id,
@@ -463,9 +548,15 @@ pub async fn proc_kill(
     kill_tree: Option<bool>,
     signal: Option<i32>,
 ) -> Result<Vec<u32>, String> {
-    tokio::task::spawn_blocking(move || {
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return Err(format!(
+            "Refusing to signal PID {pid}: out of the allowed range."
+        ));
+    }
+    let tree = kill_tree.unwrap_or(true);
+    let killed = tokio::task::spawn_blocking(move || {
         let sig = signal.unwrap_or(libc::SIGTERM);
-        if kill_tree.unwrap_or(true) {
+        if tree {
             ProcessManager::kill_process_tree(pid, sig).map_err(|e| e.to_string())
         } else {
             ProcessManager::send_signal(pid, sig).map_err(|e| e.to_string())?;
@@ -473,7 +564,25 @@ pub async fn proc_kill(
         }
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+
+    // Audit every signal the UI sends (Tier 3), success or not.
+    match AuditStore::default_store() {
+        Ok(audit_store) => {
+            if let Err(e) = audit_store.record(
+                "user",
+                "procs.kill_process",
+                &pid.to_string(),
+                3,
+                "success",
+                &serde_json::json!({ "killTree": tree, "targets": killed.len() }).to_string(),
+            ) {
+                eprintln!("[ATP] Signal sent but audit record failed for PID {pid}: {e}");
+            }
+        }
+        Err(e) => eprintln!("[ATP] Signal sent but audit store unavailable for PID {pid}: {e}"),
+    }
+    Ok(killed)
 }
 
 #[command]
@@ -515,7 +624,15 @@ pub fn autostart_toggle(file_name: String, enabled: bool) -> Result<(), String> 
 /// where the reclaimable space actually lives.
 #[command]
 pub async fn treemap_build() -> Result<TreemapNode, String> {
-    tokio::task::spawn_blocking(|| {
+    // The treemap rescans every rule; cache briefly so dashboard polling
+    // does not rescan the whole filesystem on each call.
+    if let Some((at, node)) = TREEMAP_CACHE.lock().await.clone()
+        && at.elapsed() < std::time::Duration::from_secs(60)
+    {
+        return Ok(node);
+    }
+
+    let node = tokio::task::spawn_blocking(|| {
         let engine = RuleEngine::discover_and_load().map_err(|e| e.to_string())?;
         let mut summary = ParallelScanner::scan_rules(engine.rules());
         for cat in &mut summary.categories {
@@ -526,7 +643,10 @@ pub async fn treemap_build() -> Result<TreemapNode, String> {
         Ok::<TreemapNode, String>(atp_cleaner::build_treemap(&summary))
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+
+    *TREEMAP_CACHE.lock().await = Some((std::time::Instant::now(), node.clone()));
+    Ok(node)
 }
 
 /// Parses a natural-language maintenance phrase into a systemd schedule.
@@ -544,7 +664,18 @@ pub fn schedule_parse(phrase: String) -> Result<MaintenanceSchedule, String> {
 /// because ATP ships no network calls or telemetry.
 #[command]
 pub async fn updates_brief(doc_root: Option<String>) -> Result<Vec<UpdateBrief>, String> {
-    let root = std::path::PathBuf::from(doc_root.unwrap_or_else(|| "/usr/share/doc".into()));
+    let root_str = doc_root.unwrap_or_else(|| "/usr/share/doc".into());
+
+    // Cache for a minute (keyed by doc root): this re-queries every package
+    // backend on each call, which is far too expensive for polling.
+    if let Some((at, key, briefs)) = UPDATES_BRIEF_CACHE.lock().await.clone()
+        && key == root_str
+        && at.elapsed() < std::time::Duration::from_secs(60)
+    {
+        return Ok(briefs);
+    }
+
+    let root = std::path::PathBuf::from(root_str.clone());
 
     // The package queries are async, so they run here; only the changelog file
     // reads are pushed off-thread.
@@ -558,7 +689,7 @@ pub async fn updates_brief(doc_root: Option<String>) -> Result<Vec<UpdateBrief>,
         .await
         .map_err(|e| e.to_string())?;
 
-    tokio::task::spawn_blocking(move || {
+    let briefs = tokio::task::spawn_blocking(move || {
         Ok::<Vec<UpdateBrief>, String>(
             updates
                 .iter()
@@ -573,7 +704,10 @@ pub async fn updates_brief(doc_root: Option<String>) -> Result<Vec<UpdateBrief>,
         )
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+
+    *UPDATES_BRIEF_CACHE.lock().await = Some((std::time::Instant::now(), root_str, briefs.clone()));
+    Ok(briefs)
 }
 
 #[command]
@@ -635,21 +769,29 @@ pub async fn perf_report_frame_pacing(samples: Vec<PerfSample>) -> Result<(), St
 }
 
 #[command]
-pub fn security_audit() -> Result<SecurityReport, String> {
-    Ok(SecurityAuditor::new().audit())
+pub async fn security_audit() -> Result<SecurityReport, String> {
+    // Synchronous /proc walks and subprocess calls belong off the async
+    // runtime threads.
+    tokio::task::spawn_blocking(|| Ok(SecurityAuditor::new().audit()))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[command]
-pub fn startup_analyze() -> Result<StartupReport, String> {
-    StartupAnalyzer::analyze().map_err(|e| e.to_string())
+pub async fn startup_analyze() -> Result<StartupReport, String> {
+    tokio::task::spawn_blocking(|| StartupAnalyzer::analyze().map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Application leftovers whose owning package no longer exists.
 ///
 /// Candidates only: confirming a removal is the user's decision.
 #[command]
-pub fn startup_find_leftovers() -> Result<Vec<ConfigLeftover>, String> {
-    ConfigLeftoverFinder::find().map_err(|e| e.to_string())
+pub async fn startup_find_leftovers() -> Result<Vec<ConfigLeftover>, String> {
+    tokio::task::spawn_blocking(|| ConfigLeftoverFinder::find().map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 // ================= In-App Agent Cockpit Commands =================
@@ -725,8 +867,10 @@ pub async fn agent_update_config(
     config: AgentConfig,
     engine: State<'_, Arc<AgentEngine>>,
 ) -> Result<(), String> {
-    engine.update_config(config).await;
-    Ok(())
+    engine
+        .update_config(config)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Reports whether an API key is stored in the Secret Service, without ever
@@ -842,13 +986,26 @@ pub async fn diagnostic_apply_fix(
         }
         "lower_priority" => {
             if let Some(pid_str) = target {
-                // Renice PID to +10 (lower priority)
-                let _ = std::process::Command::new("renice")
-                    .args(["+10", "-p", &pid_str])
-                    .output();
-                Ok(format!(
-                    "Lowered I/O and CPU priority for process {pid_str}"
-                ))
+                let pid: u32 = pid_str
+                    .trim()
+                    .parse()
+                    .map_err(|e: std::num::ParseIntError| e.to_string())?;
+                if pid <= 1 {
+                    return Err("Refusing to renice PID 1".to_string());
+                }
+                // Check the exit status: previously the result was ignored
+                // and failure (e.g. not permitted) was reported as success.
+                let output = std::process::Command::new("renice")
+                    .args(["+10", "-p", &pid.to_string()])
+                    .output()
+                    .map_err(|e| e.to_string())?;
+                if !output.status.success() {
+                    return Err(format!(
+                        "renice failed for process {pid}: {}",
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    ));
+                }
+                Ok(format!("Lowered I/O and CPU priority for process {pid}"))
             } else {
                 Err("Missing target PID for lower_priority action".to_string())
             }
@@ -892,11 +1049,17 @@ pub async fn voice_start_capture(
     let mut rx = session.subscribe();
     let handle = app.clone();
 
-    // Stream waveform ticks to the UI
+    // Stream waveform ticks to the UI until the capture finishes. (The
+    // broadcast sender stays alive in the session state, so without this
+    // break every capture leaked one forwarder task forever.)
     tauri::async_runtime::spawn(async move {
         while let Ok(evt) = rx.recv().await {
             use tauri::Emitter;
+            let finished = matches!(evt, atp_voice::CaptureEvent::Finished);
             let _ = handle.emit("evt://voice/event", evt);
+            if finished {
+                break;
+            }
         }
     });
 
@@ -1007,11 +1170,23 @@ mod cleanup_tests {
         assert_eq!(cleaned["bytesStaged"], 4);
         assert_eq!(cleaned["bytesReclaimed"], 0);
         assert!(draft.exists());
-        assert_eq!(
+        // Purge without the clean-issued signature token is refused.
+        assert!(
             call("tuneup.purge_quarantine", json!({}))
                 .await
-                .result
-                .unwrap()["sessionsPurged"],
+                .error
+                .is_some()
+        );
+        // With the token from `clean_junk`, an expired-only purge runs and
+        // (nothing being expired yet) purges zero sessions.
+        assert_eq!(
+            call(
+                "tuneup.purge_quarantine",
+                json!({"signatureToken": cleaned["purgeToken"]})
+            )
+            .await
+            .result
+            .unwrap()["sessionsPurged"],
             0
         );
         assert_eq!(

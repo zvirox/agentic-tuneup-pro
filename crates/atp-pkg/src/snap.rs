@@ -1,6 +1,6 @@
 use crate::backend::{PackageBackend, PackageInfo, PackagePlan, PackageUpdate};
 use async_trait::async_trait;
-use atp_core::{CoreError, RiskTier};
+use atp_core::{CoreError, ErrorKind, RiskTier};
 
 /// Backend for Snap applications.
 ///
@@ -20,17 +20,36 @@ impl SnapBackend {
         Self
     }
 
-    /// Runs `snap` and returns stdout when the call succeeded.
-    async fn snap(args: &[&str]) -> Option<String> {
+    /// Runs `snap` and returns stdout. A failed command is an error the
+    /// caller can surface, not an indistinguishable empty list.
+    async fn snap(args: &[&str]) -> Result<String, CoreError> {
         let out = tokio::process::Command::new("snap")
             .args(args)
             .output()
             .await
-            .ok()?;
+            .map_err(|e| {
+                CoreError::new(
+                    ErrorKind::Pkg,
+                    "pkg.snap_failed",
+                    true,
+                    format!("Failed running snap {}: {e}", args.join(" ")),
+                    None,
+                )
+            })?;
         if out.status.success() {
-            Some(String::from_utf8_lossy(&out.stdout).to_string())
+            Ok(String::from_utf8_lossy(&out.stdout).to_string())
         } else {
-            None
+            Err(CoreError::new(
+                ErrorKind::Pkg,
+                "pkg.snap_failed",
+                true,
+                format!(
+                    "snap {} failed: {}",
+                    args.join(" "),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+                None,
+            ))
         }
     }
 }
@@ -94,17 +113,19 @@ impl PackageBackend for SnapBackend {
     }
 
     async fn list_installed(&self) -> Result<Vec<PackageInfo>, CoreError> {
-        let Some(text) = Self::snap(&["list"]).await else {
+        if !self.is_available() {
             return Ok(Vec::new());
-        };
+        }
+        let text = Self::snap(&["list"]).await?;
         Ok(parse_snap_list(&text))
     }
 
     async fn check_updates(&self) -> Result<Vec<PackageUpdate>, CoreError> {
-        // `snap refresh --list` prints "Name Version Rev Size Publisher Notes".
-        let Some(text) = Self::snap(&["refresh", "--list"]).await else {
+        if !self.is_available() {
             return Ok(Vec::new());
-        };
+        }
+        // `snap refresh --list` prints "Name Version Rev Size Publisher Notes".
+        let text = Self::snap(&["refresh", "--list"]).await?;
 
         let installed = self.list_installed().await.unwrap_or_default();
         let mut updates = Vec::new();
@@ -117,7 +138,7 @@ impl PackageBackend for SnapBackend {
                 .iter()
                 .find(|p| p.name == cols[0])
                 .map(|p| p.version.clone())
-                .unwrap_or_else(|| "installed".into());
+                .unwrap_or_default();
 
             updates.push(PackageUpdate {
                 package_id: cols[0].to_string(),
@@ -131,11 +152,12 @@ impl PackageBackend for SnapBackend {
     }
 
     async fn audit_orphans(&self) -> Result<Vec<PackageInfo>, CoreError> {
+        if !self.is_available() {
+            return Ok(Vec::new());
+        }
         // Snap has no user-space orphan database; disabled snaps are the
         // closest equivalent and are reported rather than guessed.
-        let Some(text) = Self::snap(&["list", "--all"]).await else {
-            return Ok(Vec::new());
-        };
+        let text = Self::snap(&["list", "--all"]).await?;
 
         Ok(parse_snap_list(&text)
             .into_iter()
@@ -168,7 +190,8 @@ impl PackageBackend for SnapBackend {
             target_package: package_id.to_string(),
             affected_packages: vec![package_id.to_string()],
             download_bytes: 0,
-            disk_delta_bytes: -75_000_000,
+            // Snap sizes are not reported by `snap list`; unknown, not guessed.
+            disk_delta_bytes: 0,
             requires_polkit: true,
         })
     }
@@ -184,7 +207,7 @@ impl PackageBackend for SnapBackend {
             target_package: "snap_disabled_packages".into(),
             affected_packages: affected,
             download_bytes: 0,
-            disk_delta_bytes: -100_000_000,
+            disk_delta_bytes: 0,
             requires_polkit: true,
         })
     }

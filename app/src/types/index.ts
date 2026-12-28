@@ -212,6 +212,8 @@ export interface TaskPlan {
   user_intent: string;
   steps: PlanStep[];
   total_disk_delta_bytes: number;
+  /** True when the configured LLM planner failed and the offline heuristic produced this plan. */
+  planner_fallback?: boolean;
 }
 
 export type LlmProviderType = "sovereign_offline" | "ollama" | "claude" | "openai";

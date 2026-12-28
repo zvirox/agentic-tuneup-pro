@@ -17,7 +17,9 @@ const HELPER_PATH: &str = "/in/zvirox/AgenticTuneupHelper";
 const HELPER_INTERFACE: &str = "in.zvirox.AgenticTuneupHelper";
 
 /// Package actions the helper will accept, mirroring `atpd-helper::validator`.
-const ACTIONS: [&str; 6] = ["install", "remove", "update", "clean", "autoremove", "info"];
+/// (There is no `info` action: the helper never implemented one, and
+/// advertising it here sent callers to a guaranteed rejection.)
+const ACTIONS: [&str; 5] = ["install", "remove", "update", "clean", "autoremove"];
 
 /// Outcome of a privileged package operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

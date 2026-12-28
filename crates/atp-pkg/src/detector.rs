@@ -90,10 +90,17 @@ impl HostSystemProfile {
     }
 
     pub fn detect_binary(binary_name: &str) -> bool {
+        use std::os::unix::fs::PermissionsExt;
         if let Ok(path_var) = std::env::var("PATH") {
             for dir in path_var.split(':') {
                 let candidate = PathBuf::from(dir).join(binary_name);
-                if candidate.is_file() {
+                // A non-executable file with the right name (a leftover
+                // config, a README, …) is not an available binary.
+                if candidate.is_file()
+                    && fs::metadata(&candidate)
+                        .map(|m| m.permissions().mode() & 0o111 != 0)
+                        .unwrap_or(false)
+                {
                     return true;
                 }
             }
@@ -102,14 +109,26 @@ impl HostSystemProfile {
     }
 
     pub fn detect_appimage_presence() -> bool {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+        // User AppImage directories only, and only when an actual
+        // `.AppImage` file is present — `/opt` existing proves nothing.
+        let Ok(home) = std::env::var("HOME") else {
+            return false;
+        };
         let candidates = [
             PathBuf::from(&home).join("Applications"),
             PathBuf::from(&home).join(".local/bin"),
-            PathBuf::from("/opt"),
         ];
 
-        candidates.iter().any(|p| p.exists() && p.is_dir())
+        candidates.iter().any(|dir| {
+            fs::read_dir(dir).is_ok_and(|entries| {
+                entries.flatten().any(|e| {
+                    e.path()
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("appimage"))
+                })
+            })
+        })
     }
 }
 
@@ -121,7 +140,8 @@ mod tests {
     fn test_detect_arch_os_release() {
         let content =
             "NAME=\"Arch Linux\"\nPRETTY_NAME=\"Arch Linux\"\nID=arch\nBUILD_ID=rolling\n";
-        let temp_file = std::env::temp_dir().join("test_os_release_arch");
+        let temp_file =
+            std::env::temp_dir().join(format!("test_os_release_arch_{}", std::process::id()));
         fs::write(&temp_file, content).unwrap();
 
         let (family, name) = HostSystemProfile::detect_distro(&temp_file);
@@ -135,7 +155,8 @@ mod tests {
     fn test_detect_ubuntu_os_release() {
         let content =
             "NAME=\"Ubuntu\"\nID=ubuntu\nID_LIKE=debian\nPRETTY_NAME=\"Ubuntu 24.04 LTS\"\n";
-        let temp_file = std::env::temp_dir().join("test_os_release_ubuntu");
+        let temp_file =
+            std::env::temp_dir().join(format!("test_os_release_ubuntu_{}", std::process::id()));
         fs::write(&temp_file, content).unwrap();
 
         let (family, name) = HostSystemProfile::detect_distro(&temp_file);

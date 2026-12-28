@@ -126,8 +126,9 @@ impl PackageBackend for NativeBackend {
             risk_tier: RiskTier::Tier2Reversible,
             target_package: package_id.to_string(),
             affected_packages: vec![package_id.to_string()],
-            download_bytes: 25_000_000,
-            disk_delta_bytes: 75_000_000,
+            // Sizes unknown until the package manager resolves the package.
+            download_bytes: 0,
+            disk_delta_bytes: 0,
             requires_polkit: true,
         })
     }
@@ -141,13 +142,14 @@ impl PackageBackend for NativeBackend {
             target_package: package_id.to_string(),
             affected_packages: vec![package_id.to_string()],
             download_bytes: 0,
-            disk_delta_bytes: -75_000_000,
+            disk_delta_bytes: 0,
             requires_polkit: true,
         })
     }
 
     async fn prepare_orphan_purge(&self) -> Result<PackagePlan, CoreError> {
         let orphans = self.audit_orphans().await?;
+        let known_bytes: u64 = orphans.iter().filter_map(|o| o.size_bytes).sum();
         let affected: Vec<String> = orphans.into_iter().map(|o| o.id).collect();
         let plan_id = format!("pkg_plan_native_purge_{}", fastrand::u32(..));
 
@@ -158,13 +160,50 @@ impl PackageBackend for NativeBackend {
             target_package: "native_orphaned_packages".into(),
             affected_packages: affected,
             download_bytes: 0,
-            disk_delta_bytes: -250_000_000,
+            disk_delta_bytes: -(known_bytes as i64),
             requires_polkit: true,
         })
     }
 }
 
 impl NativeBackend {
+    /// Runs a read-only package-manager query and returns its stdout.
+    /// Spawn failures and non-zero exits are errors, so a broken tool can
+    /// never masquerade as "no updates / no orphans".
+    async fn run_query(
+        program: &str,
+        args: &[&str],
+        err_code: &'static str,
+    ) -> Result<String, CoreError> {
+        let out = tokio::process::Command::new(program)
+            .args(args)
+            .output()
+            .await
+            .map_err(|e| {
+                CoreError::new(
+                    ErrorKind::Pkg,
+                    err_code,
+                    true,
+                    format!("Failed running {program}: {e}"),
+                    None,
+                )
+            })?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).to_string())
+        } else {
+            Err(CoreError::new(
+                ErrorKind::Pkg,
+                err_code,
+                true,
+                format!(
+                    "{program} failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+                None,
+            ))
+        }
+    }
+
     async fn list_arch_installed(&self) -> Result<Vec<PackageInfo>, CoreError> {
         let output = tokio::process::Command::new("pacman")
             .args(["-Qe"])
@@ -180,8 +219,21 @@ impl NativeBackend {
                 )
             })?;
 
+        if !output.status.success() {
+            return Err(CoreError::new(
+                ErrorKind::Pkg,
+                "pkg.native_list_failed",
+                true,
+                format!(
+                    "package listing failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+                None,
+            ));
+        }
+
         let mut list = Vec::new();
-        if output.status.success() {
+        {
             let text = String::from_utf8_lossy(&output.stdout);
             for line in text.lines() {
                 let parts: Vec<&str> = line.split_whitespace().collect();
@@ -204,59 +256,67 @@ impl NativeBackend {
     }
 
     async fn check_arch_updates(&self) -> Result<Vec<PackageUpdate>, CoreError> {
-        let output = tokio::process::Command::new("pacman")
-            .args(["-Qu"])
-            .output()
-            .await;
+        let text = Self::run_query("pacman", &["-Qu"], "pkg.pacman_updates_failed").await?;
 
         let mut updates = Vec::new();
-        if let Ok(out) = output {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                for line in text.lines() {
-                    let parts: Vec<&str> = line.split_whitespace().collect();
-                    if parts.len() >= 4 {
-                        let id = parts[0].to_string();
-                        let cur_ver = parts[1].to_string();
-                        let new_ver = parts[3].to_string();
-                        updates.push(PackageUpdate {
-                            package_id: id,
-                            current_version: cur_ver,
-                            new_version: new_ver,
-                            backend: "pacman".into(),
-                            download_size_bytes: None,
-                        });
-                    }
-                }
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 4 {
+                updates.push(PackageUpdate {
+                    package_id: parts[0].to_string(),
+                    current_version: parts[1].to_string(),
+                    new_version: parts[3].to_string(),
+                    backend: "pacman".into(),
+                    download_size_bytes: None,
+                });
             }
         }
         Ok(updates)
     }
 
     async fn audit_arch_orphans(&self) -> Result<Vec<PackageInfo>, CoreError> {
-        let output = tokio::process::Command::new("pacman")
+        // `pacman -Qtdq` exits 1 (with no output) when there are no orphans,
+        // which is a success case here, not a failure.
+        let out = tokio::process::Command::new("pacman")
             .args(["-Qtdq"])
             .output()
-            .await;
+            .await
+            .map_err(|e| {
+                CoreError::new(
+                    ErrorKind::Pkg,
+                    "pkg.pacman_orphans_failed",
+                    true,
+                    format!("Failed running pacman -Qtdq: {e}"),
+                    None,
+                )
+            })?;
+        if !out.status.success() && out.status.code() != Some(1) && !out.stdout.is_empty() {
+            return Err(CoreError::new(
+                ErrorKind::Pkg,
+                "pkg.pacman_orphans_failed",
+                true,
+                format!(
+                    "pacman -Qtdq failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+                None,
+            ));
+        }
 
+        let text = String::from_utf8_lossy(&out.stdout);
         let mut orphans = Vec::new();
-        if let Ok(out) = output {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                for line in text.lines() {
-                    let pkg = line.trim();
-                    if !pkg.is_empty() {
-                        orphans.push(PackageInfo {
-                            id: pkg.to_string(),
-                            name: pkg.to_string(),
-                            version: "orphan".into(),
-                            backend: "pacman".into(),
-                            summary: "Unused native dependency (0 reverse dependencies)".into(),
-                            size_bytes: Some(15 * 1024 * 1024),
-                            is_updatable: false,
-                        });
-                    }
-                }
+        for line in text.lines() {
+            let pkg = line.trim();
+            if !pkg.is_empty() {
+                orphans.push(PackageInfo {
+                    id: pkg.to_string(),
+                    name: pkg.to_string(),
+                    version: "orphan".into(),
+                    backend: "pacman".into(),
+                    summary: "Unused native dependency (0 reverse dependencies)".into(),
+                    size_bytes: None,
+                    is_updatable: false,
+                });
             }
         }
         Ok(orphans)
@@ -280,8 +340,21 @@ impl NativeBackend {
                 )
             })?;
 
+        if !output.status.success() {
+            return Err(CoreError::new(
+                ErrorKind::Pkg,
+                "pkg.native_list_failed",
+                true,
+                format!(
+                    "package listing failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+                None,
+            ));
+        }
+
         let mut list = Vec::new();
-        if output.status.success() {
+        {
             let text = String::from_utf8_lossy(&output.stdout);
             for line in text.lines() {
                 let parts: Vec<&str> = line.split('\t').collect();
@@ -318,66 +391,65 @@ impl NativeBackend {
     }
 
     async fn check_debian_updates(&self) -> Result<Vec<PackageUpdate>, CoreError> {
-        let output = tokio::process::Command::new("apt")
-            .args(["list", "--upgradable"])
-            .output()
-            .await;
+        let text =
+            Self::run_query("apt", &["list", "--upgradable"], "pkg.apt_updates_failed").await?;
 
         let mut updates = Vec::new();
-        if let Ok(out) = output {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                for line in text.lines().skip(1) {
-                    if let Some((pkg_part, rest)) = line.split_once('/') {
-                        let id = pkg_part.trim().to_string();
-                        let parts: Vec<&str> = rest.split_whitespace().collect();
-                        let new_ver = parts.get(1).unwrap_or(&"").to_string();
-                        updates.push(PackageUpdate {
-                            package_id: id,
-                            current_version: "installed".into(),
-                            new_version: new_ver,
-                            backend: "apt".into(),
-                            download_size_bytes: None,
-                        });
-                    }
+        // Line shape: `firefox/noble-security 123.0 amd64 [upgradable from: 122.0]`
+        for line in text.lines().skip(1) {
+            if let Some((pkg_part, rest)) = line.split_once('/') {
+                let id = pkg_part.trim().to_string();
+                if id.is_empty() {
+                    continue;
                 }
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                let new_ver = parts.get(1).copied().unwrap_or("").to_string();
+                let current_version = line
+                    .split("from:")
+                    .nth(1)
+                    .map(|s| s.trim().trim_end_matches(']').trim().to_string())
+                    .unwrap_or_default();
+                updates.push(PackageUpdate {
+                    package_id: id,
+                    current_version,
+                    new_version: new_ver,
+                    backend: "apt".into(),
+                    download_size_bytes: None,
+                });
             }
         }
         Ok(updates)
     }
 
     async fn audit_debian_orphans(&self) -> Result<Vec<PackageInfo>, CoreError> {
-        let output = tokio::process::Command::new("apt-get")
-            .args(["autoremove", "--dry-run"])
-            .output()
-            .await;
+        let text = Self::run_query(
+            "apt-get",
+            &["autoremove", "--dry-run"],
+            "pkg.apt_orphans_failed",
+        )
+        .await?;
 
         let mut orphans = Vec::new();
-        if let Ok(out) = output {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                let mut in_removable = false;
-                for line in text.lines() {
-                    if line.starts_with("The following packages will be REMOVED:") {
-                        in_removable = true;
-                        continue;
-                    }
-                    if in_removable {
-                        if line.starts_with(|c: char| !c.is_whitespace()) {
-                            break;
-                        }
-                        for pkg in line.split_whitespace() {
-                            orphans.push(PackageInfo {
-                                id: pkg.to_string(),
-                                name: pkg.to_string(),
-                                version: "orphan".into(),
-                                backend: "apt".into(),
-                                summary: "Orphaned package with 0 reverse dependencies".into(),
-                                size_bytes: Some(12 * 1024 * 1024),
-                                is_updatable: false,
-                            });
-                        }
-                    }
+        let mut in_removable = false;
+        for line in text.lines() {
+            if line.starts_with("The following packages will be REMOVED:") {
+                in_removable = true;
+                continue;
+            }
+            if in_removable {
+                if line.starts_with(|c: char| !c.is_whitespace()) {
+                    break;
+                }
+                for pkg in line.split_whitespace() {
+                    orphans.push(PackageInfo {
+                        id: pkg.to_string(),
+                        name: pkg.to_string(),
+                        version: "orphan".into(),
+                        backend: "apt".into(),
+                        summary: "Orphaned package with 0 reverse dependencies".into(),
+                        size_bytes: None,
+                        is_updatable: false,
+                    });
                 }
             }
         }
@@ -399,8 +471,21 @@ impl NativeBackend {
                 )
             })?;
 
+        if !output.status.success() {
+            return Err(CoreError::new(
+                ErrorKind::Pkg,
+                "pkg.native_list_failed",
+                true,
+                format!(
+                    "package listing failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+                None,
+            ));
+        }
+
         let mut list = Vec::new();
-        if output.status.success() {
+        {
             let text = String::from_utf8_lossy(&output.stdout);
             for line in text.lines() {
                 let parts: Vec<&str> = line.split('\t').collect();
@@ -429,52 +514,77 @@ impl NativeBackend {
     }
 
     async fn check_fedora_updates(&self) -> Result<Vec<PackageUpdate>, CoreError> {
-        let output = tokio::process::Command::new("dnf")
+        // `dnf check-update` exits 100 when updates are available and 0
+        // when none are; anything else is a real failure, and its stdout
+        // (possibly an error banner) must not be parsed as updates.
+        let out = tokio::process::Command::new("dnf")
             .args(["check-update", "-q"])
             .output()
-            .await;
+            .await
+            .map_err(|e| {
+                CoreError::new(
+                    ErrorKind::Pkg,
+                    "pkg.dnf_updates_failed",
+                    true,
+                    format!("Failed running dnf check-update: {e}"),
+                    None,
+                )
+            })?;
+        match out.status.code() {
+            Some(0) => return Ok(Vec::new()),
+            Some(100) => {}
+            code => {
+                return Err(CoreError::new(
+                    ErrorKind::Pkg,
+                    "pkg.dnf_updates_failed",
+                    true,
+                    format!(
+                        "dnf check-update failed (exit {code:?}): {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ),
+                    None,
+                ));
+            }
+        }
 
+        let text = String::from_utf8_lossy(&out.stdout);
         let mut updates = Vec::new();
-        if let Ok(out) = output {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for line in text.lines() {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 2 {
-                    updates.push(PackageUpdate {
-                        package_id: parts[0].to_string(),
-                        current_version: "installed".into(),
-                        new_version: parts[1].to_string(),
-                        backend: "dnf".into(),
-                        download_size_bytes: None,
-                    });
-                }
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 2 {
+                updates.push(PackageUpdate {
+                    package_id: parts[0].to_string(),
+                    current_version: String::new(),
+                    new_version: parts[1].to_string(),
+                    backend: "dnf".into(),
+                    download_size_bytes: None,
+                });
             }
         }
         Ok(updates)
     }
 
     async fn audit_fedora_orphans(&self) -> Result<Vec<PackageInfo>, CoreError> {
-        let output = tokio::process::Command::new("dnf")
-            .args(["repoquery", "--unneeded"])
-            .output()
-            .await;
+        let text = Self::run_query(
+            "dnf",
+            &["repoquery", "--unneeded"],
+            "pkg.dnf_orphans_failed",
+        )
+        .await?;
 
         let mut orphans = Vec::new();
-        if let Ok(out) = output {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for line in text.lines() {
-                let pkg = line.trim();
-                if !pkg.is_empty() {
-                    orphans.push(PackageInfo {
-                        id: pkg.to_string(),
-                        name: pkg.to_string(),
-                        version: "unneeded".into(),
-                        backend: "dnf".into(),
-                        summary: "Unneeded dependency package".into(),
-                        size_bytes: Some(15 * 1024 * 1024),
-                        is_updatable: false,
-                    });
-                }
+        for line in text.lines() {
+            let pkg = line.trim();
+            if !pkg.is_empty() {
+                orphans.push(PackageInfo {
+                    id: pkg.to_string(),
+                    name: pkg.to_string(),
+                    version: "unneeded".into(),
+                    backend: "dnf".into(),
+                    summary: "Unneeded dependency package".into(),
+                    size_bytes: None,
+                    is_updatable: false,
+                });
             }
         }
         Ok(orphans)
@@ -496,8 +606,21 @@ impl NativeBackend {
                 )
             })?;
 
+        if !output.status.success() {
+            return Err(CoreError::new(
+                ErrorKind::Pkg,
+                "pkg.native_list_failed",
+                true,
+                format!(
+                    "package listing failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+                None,
+            ));
+        }
+
         let mut list = Vec::new();
-        if output.status.success() {
+        {
             let text = String::from_utf8_lossy(&output.stdout);
             for line in text.lines() {
                 let parts: Vec<&str> = line.split('\t').collect();
@@ -527,64 +650,59 @@ impl NativeBackend {
 
     async fn check_suse_updates(&self) -> Result<Vec<PackageUpdate>, CoreError> {
         // `zypper list-updates` prints "name | current | new | ..."
-        let output = tokio::process::Command::new("zypper")
-            .args(["--quiet", "--non-interactive", "list-updates"])
-            .output()
-            .await;
+        let text = Self::run_query(
+            "zypper",
+            &["--quiet", "--non-interactive", "list-updates"],
+            "pkg.zypper_updates_failed",
+        )
+        .await?;
 
         let mut updates = Vec::new();
-        if let Ok(out) = output {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for line in text.lines() {
-                let cols: Vec<&str> = line.split('|').map(|s| s.trim()).collect();
-                if cols.len() >= 3
-                    && !cols[0].is_empty()
-                    && cols[0] != "S"
-                    && !cols[0].starts_with('-')
-                {
-                    updates.push(PackageUpdate {
-                        package_id: cols[0].to_string(),
-                        current_version: cols[1].to_string(),
-                        new_version: cols[2].to_string(),
-                        backend: "zypper".into(),
-                        download_size_bytes: None,
-                    });
-                }
+        for line in text.lines() {
+            let cols: Vec<&str> = line.split('|').map(|s| s.trim()).collect();
+            if cols.len() >= 3 && !cols[0].is_empty() && cols[0] != "S" && !cols[0].starts_with('-')
+            {
+                updates.push(PackageUpdate {
+                    package_id: cols[0].to_string(),
+                    current_version: cols[1].to_string(),
+                    new_version: cols[2].to_string(),
+                    backend: "zypper".into(),
+                    download_size_bytes: None,
+                });
             }
         }
         Ok(updates)
     }
 
     async fn audit_suse_orphans(&self) -> Result<Vec<PackageInfo>, CoreError> {
-        let output = tokio::process::Command::new("zypper")
-            .args([
+        let text = Self::run_query(
+            "zypper",
+            &[
                 "--quiet",
                 "--non-interactive",
                 "se",
                 "--unneeded",
                 "-s",
                 "package",
-            ])
-            .output()
-            .await;
+            ],
+            "pkg.zypper_orphans_failed",
+        )
+        .await?;
 
         let mut orphans = Vec::new();
-        if let Ok(out) = output {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for line in text.lines() {
-                let cols: Vec<&str> = line.split('|').map(|s| s.trim()).collect();
-                if cols.len() >= 2 && !cols[0].is_empty() && cols[0] != "S" {
-                    let name = cols[1].to_string();
-                    orphans.push(PackageInfo {
-                        id: name.clone(),
-                        name,
-                        version: cols.get(3).map(|s| s.to_string()).unwrap_or_default(),
-                        backend: "zypper".into(),
-                        summary: "Unneeded dependency package".into(),
-                        size_bytes: None,
-                        is_updatable: false,
-                    });
-                }
+        for line in text.lines() {
+            let cols: Vec<&str> = line.split('|').map(|s| s.trim()).collect();
+            if cols.len() >= 2 && !cols[0].is_empty() && cols[0] != "S" {
+                let name = cols[1].to_string();
+                orphans.push(PackageInfo {
+                    id: name.clone(),
+                    name,
+                    version: cols.get(3).map(|s| s.to_string()).unwrap_or_default(),
+                    backend: "zypper".into(),
+                    summary: "Unneeded dependency package".into(),
+                    size_bytes: None,
+                    is_updatable: false,
+                });
             }
         }
         Ok(orphans)

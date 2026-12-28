@@ -16,7 +16,6 @@ export function PlanStepCard({
   executing,
 }: {
   step: PlanStep;
-  planId: string;
   onApprove: (stepIndex: number) => void;
   onReject: (stepIndex: number) => void;
   executing: boolean;

@@ -14,7 +14,7 @@ contents:
     dst: /usr/bin/agentic-tuneup-pro
     file_info: { mode: 0755 }
   - src: target/release/atpd-helper
-    dst: /usr/bin/atpd-helper
+    dst: /usr/libexec/atpd-helper
     file_info: { mode: 0755 }
   - src: packaging/agentic-tuneup-pro.desktop
     dst: /usr/share/applications/agentic-tuneup-pro.desktop

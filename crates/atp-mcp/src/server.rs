@@ -71,7 +71,9 @@ impl UnixSocketServer {
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(socket_path, fs::Permissions::from_mode(0o700));
+            // The parent directory is already 0700 (set before bind); the
+            // socket file itself needs only owner access.
+            let _ = fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600));
         }
 
         Ok(listener)
@@ -81,6 +83,9 @@ impl UnixSocketServer {
     pub async fn run(&self) -> Result<(), CoreError> {
         let listener = Self::bind_listener(&self.socket_path)?;
         eprintln!("[ATP-Bridge] Listening on {}", self.socket_path.display());
+        // Bound concurrent connections so a local client cannot exhaust
+        // the process by opening sockets without limit.
+        let connection_slots = Arc::new(tokio::sync::Semaphore::new(16));
 
         loop {
             tokio::select! {
@@ -91,9 +96,14 @@ impl UnixSocketServer {
                 accept_res = listener.accept() => {
                     match accept_res {
                         Ok((stream, _)) => {
+                            let Ok(permit) = connection_slots.clone().try_acquire_owned() else {
+                                eprintln!("[ATP-Bridge] Connection rejected: too many concurrent connections");
+                                continue;
+                            };
                             let dispatcher = self.dispatcher.clone();
                             let cancel_token = self.cancel_token.clone();
                             tokio::spawn(async move {
+                                let _permit = permit;
                                 Self::handle_connection(stream, dispatcher, cancel_token).await;
                             });
                         }
@@ -132,19 +142,41 @@ impl UnixSocketServer {
             return;
         }
 
-        // 2. Split stream into reader and writer
+        // 2. Split stream into reader and writer. Requests are read with an
+        // explicit byte cap: `Lines::next_line` would buffer an unbounded
+        // line from a hostile/buggy local client until memory ran out.
+        const MAX_REQUEST_BYTES: usize = 1_048_576;
         let (read_half, mut write_half) = stream.into_split();
-        let mut lines = BufReader::new(read_half).lines();
+        let mut reader = BufReader::with_capacity(64 * 1024, read_half);
+        let mut buf: Vec<u8> = Vec::with_capacity(8192);
 
         loop {
+            buf.clear();
             tokio::select! {
                 _ = cancel_token.cancelled() => {
                     break;
                 }
-                line_res = lines.next_line() => {
-                    match line_res {
-                        Ok(Some(line)) => {
-                            let trimmed = line.trim();
+                read_res = reader.read_until(b'\n', &mut buf) => {
+                    match read_res {
+                        Ok(0) => {
+                            // Client closed connection cleanly
+                            break;
+                        }
+                        Ok(_) if buf.len() > MAX_REQUEST_BYTES => {
+                            eprintln!("[ATP-Bridge] Request exceeded {MAX_REQUEST_BYTES} bytes; closing connection");
+                            let err_resp = JsonRpcResponse::error(
+                                None,
+                                JsonRpcError::invalid_params("Request exceeds the 1 MiB limit"),
+                            );
+                            if let Ok(err_bytes) = serde_json::to_vec(&err_resp) {
+                                let _ = write_half.write_all(&err_bytes).await;
+                                let _ = write_half.write_all(b"\n").await;
+                            }
+                            break;
+                        }
+                        Ok(_) => {
+                            let trimmed = String::from_utf8_lossy(&buf);
+                            let trimmed = trimmed.trim();
                             if trimmed.is_empty() {
                                 continue;
                             }
@@ -167,10 +199,6 @@ impl UnixSocketServer {
                                 }
                                 let _ = write_half.flush().await;
                             }
-                        }
-                        Ok(None) => {
-                            // Client closed connection cleanly
-                            break;
                         }
                         Err(e) => {
                             eprintln!("[ATP-Bridge] Socket read line error: {e}");
@@ -202,8 +230,14 @@ mod tests {
             let _ = server.run().await;
         });
 
-        // Give listener a moment to bind
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // Wait until the listener actually binds instead of sleeping a
+        // fixed 50 ms (flaky on loaded CI and wasteful on fast machines).
+        for _ in 0..200 {
+            if sock_path.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
 
         // Connect as client
         let mut client = UnixStream::connect(&sock_path)

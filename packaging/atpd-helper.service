@@ -6,15 +6,18 @@ Wants=dbus.service
 
 [Service]
 Type=dbus
+User=root
 BusName=in.zvirox.AgenticTuneupHelper
 ExecStart=/usr/libexec/atpd-helper
 Restart=on-failure
 RestartSec=3s
 ProtectHome=read-only
-ProtectSystem=strict
-ReadWritePaths=/var/cache /var/log /tmp
+# The helper runs package managers as root, which must modify /usr, /etc and
+# /var/lib/{dpkg,pacman,rpm,...}; a strict system sandbox made every package
+# operation fail. Authorization is enforced by Polkit in the helper instead.
+ProtectSystem=false
 PrivateTmp=true
-CapabilityBoundingSet=CAP_KILL CAP_SYS_ADMIN CAP_DAC_OVERRIDE
+CapabilityBoundingSet=CAP_KILL CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER
 
 [Install]
 WantedBy=multi-user.target

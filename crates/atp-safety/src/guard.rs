@@ -110,6 +110,10 @@ pub(crate) fn check_path(path: &Path) -> Result<(), CoreError> {
         return Err(denied("invalid_path"));
     }
     ProtectedValidator::lexical(path)?;
+    // Deliberate blanket block, kept: `~/Projects` is where marker-less
+    // project trees (backups, vendored checkouts) live, and no legitimate
+    // cleanup rule targets it. The usability fix for projects is in
+    // `directory` below, which no longer treats `$HOME` itself as a project.
     if path.starts_with(home()?.join("Projects")) {
         return Err(denied("projects_root"));
     }
@@ -150,7 +154,10 @@ pub(crate) fn directory(path: &Path, create: bool) -> Result<File, CoreError> {
     check_path(path)?;
     let home = home()?;
     let mut current = File::open("/").map_err(io)?;
-    markers(&current)?;
+    // The filesystem root is never a "project": a stray marker there (or in
+    // `$HOME` itself, which most developer homes contain) must not block
+    // every guarded path. Marker checks below apply to the target directory
+    // and its project ancestors *under* `$HOME`, never to `$HOME` or above.
     let mut prefix = PathBuf::from("/");
     for part in path.iter().skip(1) {
         prefix.push(part);
@@ -186,7 +193,11 @@ pub(crate) fn directory(path: &Path, create: bool) -> Result<File, CoreError> {
             Err(e) => return Err(io(e)),
         };
         current = next.into();
-        markers(&current)?;
+        // Skip `$HOME` itself and every ancestor above it (`/`, `/home`, …):
+        // a marker there describes the user's home, not a project boundary.
+        if !home.starts_with(&prefix) {
+            markers(&current)?;
+        }
     }
     Ok(current)
 }

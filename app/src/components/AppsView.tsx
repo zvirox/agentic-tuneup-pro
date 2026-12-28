@@ -47,6 +47,9 @@ export function AppsView({
   const [orphans, setOrphans] = useState<PackageInfo[]>([]);
 
   const [activePlan, setActivePlan] = useState<PackagePlan | null>(null);
+  /** Prepared orphan-purge plans, one per backend that has orphans. */
+  const [purgePlans, setPurgePlans] = useState<{ backend: string; plan: PackagePlan }[]>([]);
+  const [updatingAll, setUpdatingAll] = useState(false);
   const [activeTarget, setActiveTarget] = useState<{
     action: string;
     backend: string;
@@ -71,6 +74,8 @@ export function AppsView({
       setOrphans(orphansList);
     } catch (err) {
       console.error("Failed loading package data", err);
+      const msg = err instanceof Error ? err.message : String(err);
+      onTriggerToast(`Failed to load package data: ${msg}`);
     } finally {
       setLoading(false);
     }
@@ -93,9 +98,29 @@ export function AppsView({
 
   const handlePurgeOrphansClick = async () => {
     try {
-      const plan = await pkgPrepareAction("purge_orphans", "flatpak", "all_orphans");
-      setActivePlan(plan);
-      setActiveTarget({ action: "autoremove", backend: "flatpak", packageId: "" });
+      // Prepare a real purge plan for every backend that actually has
+      // orphans (the old code prepared flatpak but executed a mismatched
+      // `autoremove` with an empty package).
+      const backends = [...new Set(orphans.map((o) => o.backend))];
+      const targets = backends.length > 0 ? backends : ["flatpak"];
+      const prepared: { backend: string; plan: PackagePlan }[] = [];
+      for (const backend of targets) {
+        try {
+          const plan = await pkgPrepareAction("purge_orphans", backend, "all_orphans");
+          prepared.push({ backend, plan });
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          onTriggerToast(`Could not prepare ${backend} orphan purge: ${msg}`);
+        }
+      }
+      if (prepared.length === 0) return;
+      setPurgePlans(prepared);
+      setActivePlan(prepared[0].plan);
+      setActiveTarget({
+        action: "purge_orphans",
+        backend: prepared[0].backend,
+        packageId: "all_orphans",
+      });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       onTriggerToast(`Failed preparing orphan purge: ${msg}`);
@@ -107,6 +132,28 @@ export function AppsView({
     setExecutingPlan(true);
     setPlanProgress("Requesting Polkit authorization...");
     try {
+      if (activeTarget.action === "purge_orphans" && purgePlans.length > 0) {
+        // Execute each backend's prepared plan with its own token.
+        const failures: string[] = [];
+        for (const { backend, plan } of purgePlans) {
+          try {
+            await pkgExecutePlan("purge_orphans", backend, "all_orphans", plan.plan_id);
+          } catch (err: unknown) {
+            const msg = err instanceof Error ? err.message : String(err);
+            failures.push(`${backend}: ${msg}`);
+          }
+        }
+        if (failures.length === 0) {
+          onTriggerToast("Orphan purge executed via the Polkit helper.");
+        } else {
+          onTriggerToast(`Orphan purge partially failed: ${failures.join("; ")}`);
+        }
+        setPurgePlans([]);
+        setActivePlan(null);
+        await loadData();
+        return;
+      }
+
       const report = await pkgExecutePlan(
         activeTarget.action,
         activeTarget.backend,
@@ -124,6 +171,37 @@ export function AppsView({
     } finally {
       setExecutingPlan(false);
       setPlanProgress(null);
+    }
+  };
+
+  /** Updates every listed package through its own backend, preparing and
+   * executing a real plan per package (never a hardcoded `apt` guess). */
+  const handleUpdateAll = async () => {
+    if (updatingAll || updates.length === 0) return;
+    setUpdatingAll(true);
+    let done = 0;
+    const failures: string[] = [];
+    try {
+      for (const up of updates) {
+        try {
+          const plan = await pkgPrepareAction("update", up.backend, up.package_id);
+          await pkgExecutePlan("update", up.backend, up.package_id, plan.plan_id);
+          done += 1;
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          failures.push(`${up.package_id} (${up.backend}): ${msg}`);
+        }
+      }
+      if (failures.length === 0) {
+        onTriggerToast(`Updated ${done} package(s) via the Polkit helper.`);
+      } else {
+        onTriggerToast(
+          `Updated ${done} package(s); ${failures.length} failed: ${failures.join("; ")}`
+        );
+      }
+      await loadData();
+    } finally {
+      setUpdatingAll(false);
     }
   };
 
@@ -354,25 +432,11 @@ export function AppsView({
                 <LinearButton
                   variant="primary"
                   size="sm"
-                  onClick={() => {
-                    setActiveTarget({ action: "update", backend: "apt", packageId: "" });
-                    onTriggerToast(
-                      "Packages refresh from Flatpak and native backends; confirm the update to run it via the Polkit helper."
-                    );
-                    setActivePlan({
-                      plan_id: "update-all",
-                      action_type: "update",
-                      risk_tier: 2,
-                      target_package: "all updatable packages",
-                      affected_packages: updates.map((u) => u.package_id),
-                      download_bytes: 0,
-                      disk_delta_bytes: 0,
-                      requires_polkit: true,
-                    });
-                  }}
+                  onClick={handleUpdateAll}
+                  disabled={updatingAll}
                 >
                   <Sparkles className="size-3.5" aria-hidden="true" />
-                  <span>Update All ({updates.length})</span>
+                  <span>{updatingAll ? "Updating..." : `Update All (${updates.length})`}</span>
                 </LinearButton>
               )}
             </LinearCard>
@@ -400,22 +464,23 @@ export function AppsView({
                   <LinearButton
                     variant="secondary"
                     size="sm"
-                    onClick={() => {
-                      setActiveTarget({
-                        action: "update",
-                        backend: up.backend,
-                        packageId: up.package_id,
-                      });
-                      setActivePlan({
-                        plan_id: `update-${up.package_id}`,
-                        action_type: "update",
-                        risk_tier: 2,
-                        target_package: up.package_id,
-                        affected_packages: [up.package_id],
-                        download_bytes: 0,
-                        disk_delta_bytes: 0,
-                        requires_polkit: true,
-                      });
+                    onClick={async () => {
+                      try {
+                        const plan = await pkgPrepareAction(
+                          "update",
+                          up.backend,
+                          up.package_id
+                        );
+                        setActivePlan(plan);
+                        setActiveTarget({
+                          action: "update",
+                          backend: up.backend,
+                          packageId: up.package_id,
+                        });
+                      } catch (err: unknown) {
+                        const msg = err instanceof Error ? err.message : String(err);
+                        onTriggerToast(`Failed preparing update for ${up.package_id}: ${msg}`);
+                      }
                     }}
                   >
                     Update
@@ -507,7 +572,10 @@ export function AppsView({
       {/* Plan Execution Modal */}
       <LinearDialog
         open={Boolean(activePlan)}
-        onClose={() => setActivePlan(null)}
+        onClose={() => {
+          setActivePlan(null);
+          setPurgePlans([]);
+        }}
         ariaLabel="Package Action Plan"
         maxWidthClass="max-w-lg"
         className="p-5 space-y-4"
@@ -588,7 +656,14 @@ export function AppsView({
             )}
 
             <div className="flex justify-end gap-2 pt-1">
-              <LinearButton variant="secondary" size="sm" onClick={() => setActivePlan(null)}>
+              <LinearButton
+                variant="secondary"
+                size="sm"
+                onClick={() => {
+                  setActivePlan(null);
+                  setPurgePlans([]);
+                }}
+              >
                 Cancel
               </LinearButton>
               <LinearButton

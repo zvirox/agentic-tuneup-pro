@@ -122,7 +122,10 @@ impl Default for AgentConfig {
 /// Prompt injection containment wrapper.
 /// Wraps system telemetry, file paths, logs, and package metadata into strict data tags,
 /// escaping closing tag breakouts to prevent prompt manipulation.
-#[allow(dead_code)]
+///
+/// Test-only today: no planner path wraps data with it yet, so it is kept
+/// out of production builds instead of sitting as dead code.
+#[cfg(test)]
 pub fn wrap_system_data(label: &str, content: &str) -> String {
     let sanitized = content.replace("</system_data>", "\\<\\/system_data\\>");
     format!("<system_data label=\"{label}\">\n{sanitized}\n</system_data>")
@@ -194,11 +197,15 @@ fn parse_llm_plan(req_id: &str, user_intent: &str, raw: &str) -> Result<Plan, Co
         if step.description.trim().is_empty() {
             continue;
         }
-        let risk_tier = match step.risk_tier {
-            1 => RiskTier::Tier1Safe,
+        // The tier always comes from the server-side canonical map, never
+        // from the model: a free/local model (or a prompt-injected one)
+        // labelling a destructive tool "tier 1" must not lower its gate.
+        // The model's `risk_tier` field is parsed for shape only.
+        let _model_claimed_tier = step.risk_tier;
+        let risk_tier = match AgentEngine::risk_for_tool(&step.tool_name) {
             2 => RiskTier::Tier2Reversible,
             3 => RiskTier::Tier3Destructive,
-            _ => continue,
+            _ => RiskTier::Tier1Safe,
         };
         let arguments = if step.arguments.is_null() {
             serde_json::json!({})
@@ -316,19 +323,35 @@ impl AgentEngine {
     /// The key is written to the OS keyring rather than kept in the config or
     /// the SQLite store, so it survives restarts without ever being persisted
     /// in plaintext by this app.
-    pub async fn update_config(&self, new_config: AgentConfig) {
+    pub async fn update_config(&self, mut new_config: AgentConfig) -> Result<(), CoreError> {
+        let mut store_error: Option<CoreError> = None;
         if let Some(key) = new_config.api_key.as_ref().filter(|k| !k.trim().is_empty()) {
             let provider = provider_key_id(new_config.provider);
             if let Err(e) = crate::secrets::store_api_key(provider, key) {
-                eprintln!(
-                    "[ATP] Could not store the {provider} API key in the Secret Service: {}",
-                    e.user_message
-                );
+                store_error = Some(CoreError::new(
+                    e.kind,
+                    e.code,
+                    e.retryable,
+                    format!(
+                        "Could not store the {provider} API key in the Secret Service: {}",
+                        e.user_message
+                    ),
+                    e.details,
+                ));
             }
         }
 
+        // The plaintext key never stays in memory: the keyring is the only
+        // home for it, whether storing succeeded or not. (Previously a
+        // failed store silently kept the key in `config` and only logged.)
+        new_config.api_key = None;
         let mut cfg = self.config.write().await;
         *cfg = new_config;
+
+        match store_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     pub async fn get_active_plan(&self) -> Option<Plan> {
@@ -337,7 +360,7 @@ impl AgentEngine {
 
     /// Decomposes a user natural-language prompt into a structured Task Sheet.
     pub async fn plan_from_prompt(&self, prompt: &str) -> Result<Plan, CoreError> {
-        let req_id = format!("req_{:04x}", fastrand::u16(..));
+        let req_id = format!("req_{:016x}", fastrand::u64(..));
         let trimmed = prompt.trim();
 
         if trimmed.is_empty() {
@@ -480,11 +503,17 @@ impl AgentEngine {
     async fn plan_steps(&self, req_id: &str, prompt: &str) -> Plan {
         match self.config.read().await.provider {
             LlmProviderKind::SovereignOffline => Self::decompose_heuristic(req_id, prompt),
+            // On planner failure the heuristic plan is marked
+            // `planner_fallback` instead of silently substituting it, so
+            // the UI/audit trail can tell the user the chosen model did
+            // not produce this plan.
             LlmProviderKind::Ollama => match self.decompose_with_ollama(req_id, prompt).await {
                 Ok(plan) => plan,
                 Err(e) => {
                     eprintln!("[ATP] Ollama planning failed, using offline planner: {e}");
-                    Self::decompose_heuristic(req_id, prompt)
+                    let mut plan = Self::decompose_heuristic(req_id, prompt);
+                    plan.planner_fallback = true;
+                    plan
                 }
             },
             LlmProviderKind::Claude | LlmProviderKind::OpenAi => {
@@ -498,7 +527,9 @@ impl AgentEngine {
                                 _ => "OpenAI",
                             }
                         );
-                        Self::decompose_heuristic(req_id, prompt)
+                        let mut plan = Self::decompose_heuristic(req_id, prompt);
+                        plan.planner_fallback = true;
+                        plan
                     }
                 }
             }
@@ -748,7 +779,7 @@ impl AgentEngine {
     /// by claiming it is read-only.
     fn risk_for_tool(name: &str) -> u8 {
         match name {
-            "tuneup.clean_junk" | "tuneup.restore_quarantine" | "tuneup.disable_startup" => 2,
+            "tuneup.clean_junk" | "tuneup.restore_quarantine" => 2,
             "tuneup.remove_packages"
             | "tuneup.purge_orphans"
             | "tuneup.kill_process"
@@ -841,7 +872,11 @@ impl AgentEngine {
 
         let url = format!("{}/api/generate", endpoint.trim_end_matches('/'));
         let mut request = client.post(&url);
-        if let Some(key) = api_key {
+        // The stored Ollama credential is only ever sent to a loopback
+        // endpoint. The endpoint is user-configurable, and shipping the
+        // keyring token to an arbitrary remote host would hand that host
+        // the credential for (presumably) a different service.
+        if let Some(key) = api_key.filter(|_| Self::is_local_endpoint(&endpoint)) {
             request = request.bearer_auth(key);
         }
 
@@ -891,6 +926,24 @@ impl AgentEngine {
         parse_llm_plan(req_id, prompt, reply)
     }
 
+    /// True when an endpoint URL points at this machine (loopback host).
+    fn is_local_endpoint(endpoint: &str) -> bool {
+        let after_scheme = endpoint
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or(endpoint);
+        let after_scheme = after_scheme.rsplit('@').next().unwrap_or(after_scheme);
+        // Bracketed IPv6 literal: host is inside `[...]`.
+        if let Some(rest) = after_scheme.strip_prefix('[') {
+            return rest.split(']').next() == Some("::1");
+        }
+        let host = after_scheme
+            .split(['/', ':', '?', '#'])
+            .next()
+            .unwrap_or("");
+        matches!(host, "localhost" | "127.0.0.1" | "::1")
+    }
+
     /// Runs one tool through the MCP dispatcher and returns its JSON result.
     async fn call_tool(
         &self,
@@ -905,12 +958,17 @@ impl AgentEngine {
         };
 
         let resp = self.dispatcher.dispatch(req).await;
+        let error_message = resp
+            .error
+            .as_ref()
+            .map(|e| e.message.clone())
+            .unwrap_or_else(|| "no error detail returned".to_string());
         resp.result.ok_or_else(|| {
             CoreError::new(
                 ErrorKind::Mcp,
                 "agent.measurement_failed",
                 false,
-                format!("Could not measure {name}"),
+                format!("Could not measure {name}: {error_message}"),
                 None,
             )
         })
@@ -1046,12 +1104,18 @@ impl AgentEngine {
             )
         })?;
 
-        if step.status == StepStatus::Completed || step.status == StepStatus::Rejected {
+        // Only a step still awaiting dispatch/approval can receive a
+        // nonce. (Previously any non-terminal step qualified — including
+        // one already executing — and re-issuing overwrote the live nonce.)
+        if !matches!(
+            step.status,
+            StepStatus::Pending | StepStatus::WaitingApproval
+        ) {
             return Err(CoreError::new(
                 ErrorKind::Safety,
                 "safety.step_not_approvable",
                 false,
-                "Step has already been resolved and cannot be approved again.",
+                "Step is not in an approvable state and cannot be approved again.",
                 None,
             ));
         }
@@ -1104,6 +1168,67 @@ impl AgentEngine {
         step_index: usize,
         approval_nonce: &str,
     ) -> Result<serde_json::Value, CoreError> {
+        // Validate state and canonical tier *before* consuming the nonce:
+        // approval must target a step that is actually awaiting approval,
+        // and its stored risk tier must match the server-side map (a
+        // plan step whose tier was lowered must never execute).
+        {
+            let active = self.active_plan.read().await;
+            let plan = active.as_ref().ok_or_else(|| {
+                CoreError::new(
+                    ErrorKind::Ipc,
+                    "agent.no_active_plan",
+                    false,
+                    "No active plan found.",
+                    None,
+                )
+            })?;
+            if plan.plan_id != plan_id {
+                return Err(CoreError::new(
+                    ErrorKind::Ipc,
+                    "agent.plan_mismatch",
+                    false,
+                    "Plan ID mismatch.",
+                    None,
+                ));
+            }
+            let step = plan.steps.get(step_index).ok_or_else(|| {
+                CoreError::new(
+                    ErrorKind::Ipc,
+                    "agent.step_not_found",
+                    false,
+                    "Step index out of range.",
+                    None,
+                )
+            })?;
+            if !matches!(
+                step.status,
+                StepStatus::Pending | StepStatus::WaitingApproval
+            ) {
+                return Err(CoreError::new(
+                    ErrorKind::Safety,
+                    "safety.step_not_approvable",
+                    false,
+                    "Step is not awaiting approval.",
+                    None,
+                ));
+            }
+            let stored_tier = match step.risk_tier {
+                RiskTier::Tier1Safe => 1u8,
+                RiskTier::Tier2Reversible => 2,
+                RiskTier::Tier3Destructive => 3,
+            };
+            if stored_tier != Self::risk_for_tool(&step.tool_name) {
+                return Err(CoreError::new(
+                    ErrorKind::Safety,
+                    "safety.step_tier_mismatch",
+                    false,
+                    "Step risk tier does not match the canonical tool tier; refusing to execute.",
+                    None,
+                ));
+            }
+        }
+
         self.consume_approval_nonce(plan_id, step_index, approval_nonce)
             .await?;
 
@@ -1157,6 +1282,61 @@ impl AgentEngine {
         let resp = self.dispatcher.dispatch(call_req).await;
 
         let result = if let Some(res) = resp.result {
+            // `tuneup.purge_orphans` only *prepares* a plan (with a
+            // single-use plan token). Chaining the execution here — with
+            // the human approval nonce just consumed as the approval
+            // token — is what makes an approved purge step actually
+            // purge, instead of reporting "completed" for a preparation.
+            if step_to_run.tool_name == TOOL_PURGE_ORPHANS {
+                let plan_token = res
+                    .get("planToken")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let backend = res
+                    .get("backend")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("all")
+                    .to_string();
+                let exec_req = atp_mcp::JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(serde_json::json!(step_index)),
+                    method: "tools/call".into(),
+                    params: serde_json::json!({
+                        "name": "tuneup.execute_package_plan",
+                        "arguments": {
+                            "action": "autoremove",
+                            "backend": backend,
+                            "packageId": "",
+                            "approvalToken": approval_nonce,
+                            "planToken": plan_token,
+                        },
+                    }),
+                };
+                let exec_resp = self.dispatcher.dispatch(exec_req).await;
+                match exec_resp.result {
+                    Some(_) => {}
+                    None => {
+                        let err_obj = exec_resp
+                            .error
+                            .map(|e| e.message)
+                            .unwrap_or_else(|| "Tool failed".into());
+                        let mut active = self.active_plan.write().await;
+                        if let Some(plan) = active.as_mut() {
+                            if let Some(step) = plan.steps.get_mut(step_index) {
+                                step.status = StepStatus::Failed;
+                            }
+                        }
+                        return Err(CoreError::new(
+                            ErrorKind::Mcp,
+                            "agent.step_execution_failed",
+                            false,
+                            err_obj,
+                            None,
+                        ));
+                    }
+                }
+            }
             let mut active = self.active_plan.write().await;
             if let Some(plan) = active.as_mut() {
                 if let Some(step) = plan.steps.get_mut(step_index) {
@@ -1189,38 +1369,59 @@ impl AgentEngine {
 
     /// Rejects a specific plan step.
     pub async fn reject_step(&self, plan_id: &str, step_index: usize) -> Result<(), CoreError> {
-        let mut active = self.active_plan.write().await;
-        let plan = active.as_mut().ok_or_else(|| {
-            CoreError::new(
-                ErrorKind::Ipc,
-                "agent.no_active_plan",
-                false,
-                "No active plan found.",
-                None,
-            )
-        })?;
+        {
+            let mut active = self.active_plan.write().await;
+            let plan = active.as_mut().ok_or_else(|| {
+                CoreError::new(
+                    ErrorKind::Ipc,
+                    "agent.no_active_plan",
+                    false,
+                    "No active plan found.",
+                    None,
+                )
+            })?;
 
-        if plan.plan_id != plan_id {
-            return Err(CoreError::new(
-                ErrorKind::Ipc,
-                "agent.plan_mismatch",
-                false,
-                "Plan ID mismatch.",
-                None,
-            ));
+            if plan.plan_id != plan_id {
+                return Err(CoreError::new(
+                    ErrorKind::Ipc,
+                    "agent.plan_mismatch",
+                    false,
+                    "Plan ID mismatch.",
+                    None,
+                ));
+            }
+
+            let step = plan.steps.get_mut(step_index).ok_or_else(|| {
+                CoreError::new(
+                    ErrorKind::Ipc,
+                    "agent.step_not_found",
+                    false,
+                    "Step index out of range.",
+                    None,
+                )
+            })?;
+
+            if !matches!(
+                step.status,
+                StepStatus::Pending | StepStatus::WaitingApproval
+            ) {
+                return Err(CoreError::new(
+                    ErrorKind::Safety,
+                    "safety.step_not_rejectable",
+                    false,
+                    "Step has already been resolved or is executing.",
+                    None,
+                ));
+            }
+            step.status = StepStatus::Rejected;
         }
 
-        let step = plan.steps.get_mut(step_index).ok_or_else(|| {
-            CoreError::new(
-                ErrorKind::Ipc,
-                "agent.step_not_found",
-                false,
-                "Step index out of range.",
-                None,
-            )
-        })?;
-
-        step.status = StepStatus::Rejected;
+        // Invalidate any outstanding nonce for this step: a rejection must
+        // be final, not a state a previously issued nonce can override.
+        self.approval_nonces
+            .write()
+            .await
+            .remove(&(plan_id.to_string(), step_index));
         Ok(())
     }
 
@@ -1365,13 +1566,31 @@ mod tests {
     fn test_parse_llm_plan_drops_disallowed_tools_and_tiers() {
         let raw = r#"{"steps":[
             {"tool_name":"tuneup.shutdown_system","description":"Bad tool","risk_tier":3},
-            {"tool_name":"tuneup.purge_orphans","description":"Missing tier","risk_tier":9},
+            {"tool_name":"tuneup.purge_orphans","description":"Purge them","risk_tier":1},
             {"tool_name":"tuneup.list_orphans","description":"Valid step","risk_tier":1}
         ]}"#;
 
         let plan = parse_llm_plan("req_3", "purge", raw).unwrap();
-        assert_eq!(plan.steps.len(), 1);
-        assert_eq!(plan.steps[0].tool_name, TOOL_LIST_ORPHANS);
+        // The unknown tool is dropped; the purge step is kept but its tier
+        // is recomputed server-side — the model claiming tier 1 for a
+        // destructive tool must not lower its approval gate.
+        assert_eq!(plan.steps.len(), 2);
+        assert_eq!(plan.steps[0].tool_name, TOOL_PURGE_ORPHANS);
+        assert_eq!(plan.steps[0].risk_tier, RiskTier::Tier3Destructive);
+        assert_eq!(plan.steps[1].tool_name, TOOL_LIST_ORPHANS);
+    }
+
+    #[test]
+    fn test_is_local_endpoint_only_loopback() {
+        assert!(AgentEngine::is_local_endpoint("http://localhost:11434"));
+        assert!(AgentEngine::is_local_endpoint("http://127.0.0.1:11434/v1"));
+        assert!(AgentEngine::is_local_endpoint("https://[::1]:8080"));
+        assert!(!AgentEngine::is_local_endpoint(
+            "https://ollama.example.com"
+        ));
+        assert!(!AgentEngine::is_local_endpoint(
+            "https://localhost.evil.com"
+        ));
     }
 
     #[test]
@@ -1560,14 +1779,25 @@ mod tests {
         let nonce = engine.issue_approval_nonce(&plan.plan_id, 1).await.unwrap();
         assert_eq!(nonce.len(), 32);
 
-        // The nonced approval itself is accepted (purge prepares a plan here).
-        assert!(engine.approve_step(&plan.plan_id, 1, &nonce).await.is_ok());
+        // The nonced approval is accepted: the nonce validates and the
+        // chained purge execution proceeds to the privileged helper. In a
+        // test environment there is no helper/Polkit, so execution may
+        // fail there — but never with the nonce-rejection code.
+        match engine.approve_step(&plan.plan_id, 1, &nonce).await {
+            Ok(_) => {}
+            Err(e) => assert_ne!(
+                e.code, "safety.invalid_signature_token",
+                "the issued nonce must be accepted: {e:?}"
+            ),
+        }
 
         let replay = engine.approve_step(&plan.plan_id, 1, &nonce).await;
         assert!(replay.is_err());
-        assert_eq!(
-            replay.unwrap_err().code,
-            "safety.invalid_signature_token",
+        assert!(
+            matches!(
+                replay.unwrap_err().code.as_str(),
+                "safety.invalid_signature_token" | "safety.step_not_approvable"
+            ),
             "a used nonce must not authorise a second step"
         );
 

@@ -3,7 +3,6 @@
 use atp_core::error::CoreError;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::Path;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -72,23 +71,43 @@ impl SnapshotManager {
 
         let recommended = providers.first().copied();
 
+        // A provider binary on disk is not enough: timeshift, snapper and
+        // btrfs snapshot creation all require root, and this app runs as the
+        // desktop user. Advertising `auto_snapshot_enabled` without that
+        // privilege made every pre-change snapshot fail silently.
+        let auto_snapshot_enabled = recommended.is_some() && Self::is_privileged();
+
         SnapshotCapability {
             available_providers: providers,
             recommended_provider: recommended,
-            auto_snapshot_enabled: true,
+            auto_snapshot_enabled,
             btrfs_root_detected: btrfs_root,
         }
     }
 
-    /// Verifies if a given executable exists in standard system paths.
+    /// True when the process runs as root, which every snapshot provider
+    /// needs to create a snapshot.
+    fn is_privileged() -> bool {
+        rustix::process::geteuid().as_raw() == 0
+    }
+
+    /// Verifies if a given executable exists, searching `$PATH` first and
+    /// then the standard system directories, and requires the executable bit.
     fn check_binary_exists(bin_name: &str) -> bool {
-        let paths = ["/usr/bin", "/bin", "/usr/sbin", "/sbin", "/usr/local/bin"];
-        for dir in paths {
-            if Path::new(dir).join(bin_name).exists() {
-                return true;
-            }
-        }
-        false
+        use std::os::unix::fs::PermissionsExt;
+        let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).collect())
+            .unwrap_or_default();
+        dirs.extend(
+            ["/usr/bin", "/bin", "/usr/sbin", "/sbin", "/usr/local/bin"]
+                .into_iter()
+                .map(std::path::PathBuf::from),
+        );
+        dirs.iter().any(|dir| {
+            fs::metadata(dir.join(bin_name))
+                .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+        })
     }
 
     /// Checks if root filesystem mount is formatted as btrfs.
@@ -122,6 +141,29 @@ impl SnapshotManager {
             }
         };
 
+        // Fail closed before spawning anything: without the provider binary
+        // or root, no snapshot can be created, and callers must not mistake
+        // that for a successful pre-change restore point.
+        let bin = match chosen_provider {
+            SnapshotProvider::Timeshift => "timeshift",
+            SnapshotProvider::Snapper => "snapper",
+            SnapshotProvider::Btrfs => "btrfs",
+        };
+        if !Self::check_binary_exists(bin) {
+            return Err(CoreError::safety(
+                "snapshot.no_provider",
+                format!("Snapshot provider binary '{bin}' was not found on this system."),
+            ));
+        }
+        if !Self::is_privileged() {
+            return Err(CoreError::safety(
+                "snapshot.requires_root",
+                "Creating a filesystem snapshot requires root (Timeshift, Snapper and Btrfs \
+                 snapshot creation are privileged). Run the privileged helper or create the \
+                 snapshot manually before this change.",
+            ));
+        }
+
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -145,6 +187,10 @@ impl SnapshotManager {
                 Self::parse_cmd_output(cmd, snapshot_id, chosen_provider, timestamp, description)
             }
             SnapshotProvider::Btrfs => {
+                // `btrfs subvolume snapshot` refuses a destination whose
+                // parent does not exist, and `/.snapshots` is absent on a
+                // stock install, so create it first.
+                let _ = fs::create_dir_all("/.snapshots");
                 let dest = format!("/.snapshots/{snapshot_id}");
                 let cmd = Command::new("btrfs")
                     .args(["subvolume", "snapshot", "-r", "/", &dest])
@@ -164,30 +210,26 @@ impl SnapshotManager {
         description: &str,
     ) -> Result<SnapshotRecord, CoreError> {
         match cmd_result {
-            Ok(out) => {
-                let success = out.status.success();
-                let msg = if success {
-                    String::from_utf8_lossy(&out.stdout).to_string()
-                } else {
-                    String::from_utf8_lossy(&out.stderr).to_string()
-                };
-                Ok(SnapshotRecord {
-                    id,
-                    provider,
-                    timestamp,
-                    description: description.to_string(),
-                    success,
-                    output_or_error: msg.trim().to_string(),
-                })
-            }
-            Err(e) => Ok(SnapshotRecord {
+            Ok(out) if out.status.success() => Ok(SnapshotRecord {
                 id,
                 provider,
                 timestamp,
                 description: description.to_string(),
-                success: false,
-                output_or_error: e.to_string(),
+                success: true,
+                output_or_error: String::from_utf8_lossy(&out.stdout).trim().to_string(),
             }),
+            Ok(out) => Err(CoreError::safety(
+                "snapshot.create_failed",
+                format!(
+                    "{provider} snapshot creation failed ({}): {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+            )),
+            Err(e) => Err(CoreError::safety(
+                "snapshot.create_failed",
+                format!("Could not run {provider} to create a snapshot: {e}"),
+            )),
         }
     }
 }
@@ -199,7 +241,37 @@ mod tests {
     #[test]
     fn test_snapshot_detection() {
         let cap = SnapshotManager::detect();
-        assert!(cap.auto_snapshot_enabled);
+        // Auto-snapshots are only enabled when a provider exists *and* the
+        // process could actually use it (root). An unprivileged desktop
+        // session must never claim the safety net is on.
+        if SnapshotManager::is_privileged() {
+            assert_eq!(
+                cap.auto_snapshot_enabled,
+                cap.recommended_provider.is_some()
+            );
+        } else {
+            assert!(!cap.auto_snapshot_enabled);
+        }
+    }
+
+    #[test]
+    fn test_failed_snapshot_command_is_an_error_not_a_record() {
+        use std::os::unix::process::ExitStatusExt;
+        let failed = std::process::Output {
+            status: std::process::ExitStatus::from_raw(256),
+            stdout: Vec::new(),
+            stderr: b"permission denied".to_vec(),
+        };
+        let err = SnapshotManager::parse_cmd_output(
+            Ok(failed),
+            "snap_test_0".into(),
+            SnapshotProvider::Timeshift,
+            0,
+            "test",
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "snapshot.create_failed");
+        assert!(err.user_message.contains("permission denied"));
     }
 
     #[test]
@@ -216,8 +288,23 @@ mod tests {
             Some(SnapshotProvider::Timeshift),
         );
 
-        assert!(record.is_ok());
-        let rec = record.unwrap();
-        assert_eq!(rec.provider, SnapshotProvider::Timeshift);
+        // Missing binary or missing root must surface as an error a caller
+        // can act on, never as a record claiming success. (When running as
+        // root with timeshift installed the call may legitimately succeed;
+        // in that case it must be a real, successful record.)
+        match record {
+            Ok(rec) => {
+                assert!(SnapshotManager::is_privileged());
+                assert_eq!(rec.provider, SnapshotProvider::Timeshift);
+                assert!(rec.success);
+            }
+            Err(e) => {
+                assert!(
+                    e.code == "snapshot.no_provider" || e.code == "snapshot.requires_root",
+                    "unexpected error code {}",
+                    e.code
+                );
+            }
+        }
     }
 }

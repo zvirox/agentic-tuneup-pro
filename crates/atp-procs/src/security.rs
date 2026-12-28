@@ -92,6 +92,9 @@ impl SecurityAuditor {
     /// no dependency on `ss` being installed.
     fn audit_listeners(&self) -> Vec<SecurityFinding> {
         let mut findings = Vec::new();
+        // Resolve every listening socket's owner from one `/proc` walk; the
+        // old per-socket scan cost O(sockets × processes × fds).
+        let owners = Self::process_map();
         let state = self.read_proc_net("tcp");
         let state6 = self.read_proc_net("tcp6");
 
@@ -115,18 +118,9 @@ impl SecurityAuditor {
                     continue;
                 }
 
-                let exposure = if addr == "0.0.0.0" || addr == "::" {
-                    Exposure::Public
-                } else if addr.starts_with("192.168.")
-                    || addr.starts_with("10.")
-                    || addr.starts_with("172.")
-                {
-                    Exposure::Local
-                } else {
-                    Exposure::Broad
-                };
+                let exposure = Self::classify_exposure(&addr);
 
-                let (name, command) = self.process_for_inode(cols[9]);
+                let (name, command) = owners.get(cols[9]).cloned().unwrap_or((None, None));
                 findings.push(SecurityFinding {
                     id: format!("listener_{family}_{port}"),
                     title: format!("Port {port} is listening on {addr}"),
@@ -177,19 +171,28 @@ impl SecurityAuditor {
                 }
                 let executable = meta.permissions().mode() & 0o111 != 0;
 
-                let looks_like_appimage = executable
+                // A real ELF starts `7f 45 4c 46` ("ELF"); bytes 4..8 are
+                // class/data/version/OSABI and are never all zero, so the
+                // old 8-byte comparison could never match a real binary.
+                // An AppImage also carries the suffix, and the finding is
+                // about software *running* unconfined, so require both.
+                let has_appimage_suffix = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("appimage"));
+                let is_elf = executable
                     && std::fs::File::open(&path)
                         .ok()
                         .and_then(|f| {
                             use std::io::Read;
-                            let mut buf = [0u8; 8];
+                            let mut buf = [0u8; 4];
                             let mut f = f;
                             f.read_exact(&mut buf).ok()?;
-                            Some(buf == [0x7f, b'E', b'L', b'F', 0, 0, 0, 0])
+                            Some(buf == [0x7f, b'E', b'L', b'F'])
                         })
                         .unwrap_or(false);
 
-                if !looks_like_appimage {
+                if !has_appimage_suffix || !is_elf || !Self::is_running(&path) {
                     continue;
                 }
 
@@ -255,10 +258,12 @@ impl SecurityAuditor {
         std::fs::read_to_string(format!("/proc/net/{file}")).unwrap_or_default()
     }
 
-    /// Resolves the socket's owning process from the inode column.
-    fn process_for_inode(&self, inode: &str) -> (Option<String>, Option<String>) {
+    /// Maps every socket inode to its owning process (`bin`, full cmdline)
+    /// in a single `/proc` walk.
+    fn process_map() -> std::collections::HashMap<String, (Option<String>, Option<String>)> {
+        let mut map = std::collections::HashMap::new();
         let Ok(entries) = std::fs::read_dir("/proc") else {
-            return (None, None);
+            return map;
         };
 
         for entry in entries.flatten() {
@@ -268,33 +273,61 @@ impl SecurityAuditor {
             }
 
             let cmdline = entry.path().join("cmdline");
-            if let Ok(raw) = std::fs::read(&cmdline) {
-                let cmd = String::from_utf8_lossy(&raw)
-                    .replace('\0', " ")
-                    .trim()
-                    .to_string();
-                if cmd.is_empty() {
-                    continue;
-                }
-                let argv0 = cmd.split_whitespace().next().unwrap_or("").to_string();
-                let bin = argv0.rsplit('/').next().unwrap_or(&argv0).to_string();
+            let Ok(raw) = std::fs::read(&cmdline) else {
+                continue;
+            };
+            let cmd = String::from_utf8_lossy(&raw)
+                .replace('\0', " ")
+                .trim()
+                .to_string();
+            if cmd.is_empty() {
+                continue;
+            }
+            let argv0 = cmd.split_whitespace().next().unwrap_or("").to_string();
+            let bin = argv0.rsplit('/').next().unwrap_or(&argv0).to_string();
 
-                let fd_dir = entry.path().join("fd");
-                if let Ok(fds) = std::fs::read_dir(fd_dir) {
-                    for fd in fds.flatten() {
-                        if let Ok(link) = std::fs::read_link(fd.path()) {
-                            if link
-                                .to_string_lossy()
-                                .ends_with(&format!("socket:[{inode}]"))
-                            {
-                                return (Some(bin), Some(cmd));
-                            }
+            let fd_dir = entry.path().join("fd");
+            if let Ok(fds) = std::fs::read_dir(fd_dir) {
+                for fd in fds.flatten() {
+                    if let Ok(link) = std::fs::read_link(fd.path()) {
+                        let target = link.to_string_lossy().to_string();
+                        if let Some(inode) = target
+                            .strip_prefix("socket:[")
+                            .and_then(|s| s.strip_suffix(']'))
+                        {
+                            map.entry(inode.to_string())
+                                .or_insert_with(|| (Some(bin.clone()), Some(cmd.clone())));
                         }
                     }
                 }
             }
         }
-        (None, None)
+        map
+    }
+
+    /// True when `path` is the executable of a currently running process
+    /// (by `/proc/<pid>/exe` or argv[0]).
+    fn is_running(path: &std::path::Path) -> bool {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            if std::fs::read_link(entry.path().join("exe")).is_ok_and(|exe| exe == path) {
+                return true;
+            }
+            if let Ok(raw) = std::fs::read(entry.path().join("cmdline")) {
+                let cmd = String::from_utf8_lossy(&raw);
+                let argv0 = cmd.split('\0').next().unwrap_or("");
+                if argv0 == path.to_string_lossy() {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Parses `/proc/net/tcp` hex `0100007F:1F90` into `("127.0.0.1", 8080)`.
@@ -319,28 +352,57 @@ impl SecurityAuditor {
                 .collect::<Vec<_>>()
                 .join(".")
         } else {
-            // IPv6: four little-endian 32-bit words.
-            let mut out = String::new();
+            // IPv6: four little-endian 32-bit words. Each word's bytes are
+            // written most-significant first, so byte order must be reversed
+            // within the word before reassembly; `Ipv6Addr` then renders the
+            // canonical compressed form (`::1`, `::`, `fe80::1`, …).
+            if addr_hex.len() != 32 {
+                return None;
+            }
+            let mut bytes = [0u8; 16];
             for w in 0..4 {
                 let word = addr_hex.get(w * 8..(w + 1) * 8)?;
-                let bytes = (0..4)
-                    .map(|i| u8::from_str_radix(word.get(i * 2..i * 2 + 2)?, 16).ok())
-                    .collect::<Option<Vec<u8>>>()?;
-                for pair in bytes.chunks(2) {
-                    if !out.is_empty() {
-                        out.push(':');
-                    }
-                    out.push_str(&format!("{:02x}{:02x}", pair[0], pair[1]));
+                for i in 0..4 {
+                    // Written pair (3 - i) is address byte i of this word.
+                    let pair = word.get((3 - i) * 2..(3 - i) * 2 + 2)?;
+                    bytes[w * 4 + i] = u8::from_str_radix(pair, 16).ok()?;
                 }
             }
-            if out.is_empty() { "::".into() } else { out }
+            std::net::Ipv6Addr::from(bytes).to_string()
         };
 
         Some((addr, port))
     }
 
     fn is_loopback(addr: &str) -> bool {
-        addr == "127.0.0.1" || addr == "::1" || addr == "localhost"
+        // `IpAddr::is_loopback` covers the whole 127.0.0.0/8 block (so the
+        // stub resolver's 127.0.0.53 is correctly loopback) and `::1`.
+        addr == "localhost"
+            || addr
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    }
+
+    /// Classifies a bind address by how far it can be reached.
+    fn classify_exposure(addr: &str) -> Exposure {
+        let Ok(ip) = addr.parse::<std::net::IpAddr>() else {
+            return Exposure::Broad;
+        };
+        if ip.is_unspecified() {
+            return Exposure::Public;
+        }
+        let private = match ip {
+            std::net::IpAddr::V4(v4) => v4.is_private(),
+            std::net::IpAddr::V6(v6) => {
+                // Unique-local fc00::/7 (std's `is_unique_local` is unstable).
+                u16::from(v6.segments()[0]) & 0xfe00 == 0xfc00
+            }
+        };
+        if private {
+            Exposure::Local
+        } else {
+            Exposure::Broad
+        }
     }
 }
 
@@ -370,6 +432,40 @@ mod tests {
         assert_eq!(
             SecurityAuditor::parse_hex_addr("3201A8C0:0016", "tcp"),
             Some(("192.168.1.50".into(), 22))
+        );
+    }
+
+    #[test]
+    fn test_parse_hex_addr_ipv6() {
+        // ::1 — three zero words, then the little-endian word `01000000`.
+        assert_eq!(
+            SecurityAuditor::parse_hex_addr("00000000000000000000000001000000:1F90", "tcp6"),
+            Some(("::1".into(), 8080))
+        );
+        // Wildcard `::`.
+        assert_eq!(
+            SecurityAuditor::parse_hex_addr("00000000000000000000000000000000:0050", "tcp6"),
+            Some(("::".into(), 80))
+        );
+        // fe80::1 — first word written `000080FE`, last word `01000000`.
+        assert_eq!(
+            SecurityAuditor::parse_hex_addr("000080FE000000000000000001000000:0016", "tcp6"),
+            Some(("fe80::1".into(), 22))
+        );
+        assert!(SecurityAuditor::is_loopback("::1"));
+        assert!(SecurityAuditor::is_loopback("127.0.0.53"));
+        assert_eq!(SecurityAuditor::classify_exposure("::"), Exposure::Public);
+        assert_eq!(
+            SecurityAuditor::classify_exposure("0.0.0.0"),
+            Exposure::Public
+        );
+        assert_eq!(
+            SecurityAuditor::classify_exposure("192.168.1.5"),
+            Exposure::Local
+        );
+        assert_eq!(
+            SecurityAuditor::classify_exposure("8.8.8.8"),
+            Exposure::Broad
         );
     }
 

@@ -83,6 +83,8 @@ export function ProcessExplorer({
       }
     } catch (err) {
       console.error("Failed loading process explorer data", err);
+      const msg = err instanceof Error ? err.message : String(err);
+      onTriggerToast(`Failed to load processes: ${msg}`);
     } finally {
       setLoading(false);
     }
@@ -97,7 +99,9 @@ export function ProcessExplorer({
     try {
       const sig = forceKill ? 9 : 15;
       const killed = await procKill(targetKillPid.pid, killTree, sig);
-      onTriggerToast(`Sent signal to ${killed.length} process(es) successfully.`);
+      onTriggerToast(
+        `Signalled ${killed.length} process(es); they may take a moment to exit.`
+      );
       setTargetKillPid(null);
       await loadData();
     } catch (err: unknown) {

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Activity,
   Archive,
@@ -100,18 +100,27 @@ export default function App() {
 
   const [telemetry, setTelemetry] = useState<TelemetrySnapshot | null>(null);
   const [topGroups, setTopGroups] = useState<AppProcessGroup[]>([]);
-  const [cpuHistory, setCpuHistory] = useState<number[]>([20, 22, 25, 24, 26, 23, 24]);
-  const [memHistory, setMemHistory] = useState<number[]>([38, 38, 39, 39, 38, 39, 39]);
-  const [diskHistory, setDiskHistory] = useState<number[]>([45, 48, 52, 49, 53, 56, 54]);
-  const [netHistory, setNetHistory] = useState<number[]>([120, 340, 850, 420, 150, 600, 280]);
+  // Histories start empty and fill from real telemetry; seeded numbers
+  // here previously rendered fabricated gauges before (or without) data.
+  const [cpuHistory, setCpuHistory] = useState<number[]>([]);
+  const [memHistory, setMemHistory] = useState<number[]>([]);
+  const [diskHistory, setDiskHistory] = useState<number[]>([]);
+  const [netHistory, setNetHistory] = useState<number[]>([]);
   const [health, setHealth] = useState<HealthScore>({
-    score: 100,
-    rating: "good",
+    score: 0,
+    rating: "unknown",
     deductions: [],
   });
 
   useEffect(() => {
-    getTelemetrySnapshot().then((snap) => setTelemetry(snap)).catch(() => {});
+    // Initial-load failures are surfaced, not swallowed: an empty
+    // catch previously left fabricated gauges looking like real data.
+    getTelemetrySnapshot()
+      .then((snap) => setTelemetry(snap))
+      .catch((err) => {
+        console.error("Telemetry snapshot failed", err);
+        announce("Telemetry unavailable.");
+      });
     getTelemetryHistory(30)
       .then((history) => {
         if (history.length > 0) {
@@ -127,20 +136,27 @@ export default function App() {
             history.map((h) =>
               h.disk && h.disk.total_bytes > 0
                 ? Number(((h.disk.used_bytes / h.disk.total_bytes) * 100).toFixed(1))
-                : 48.5
+                : 0
             )
           );
           setNetHistory(history.map((h) => h.network.download_bytes_per_sec / 1024));
         }
       })
-      .catch(() => {});
+      .catch((err) => console.error("Telemetry history failed", err));
 
-    getHealthScore().then((h) => setHealth(h)).catch(() => {});
-    procListGroups("cpu").then((g) => setTopGroups(g.slice(0, 4))).catch(() => {});
-    snapshotDetect().then(setSnapshotCap).catch(() => {});
+    getHealthScore()
+      .then((h) => setHealth(h))
+      .catch((err) => console.error("Health score failed", err));
+    procListGroups("cpu")
+      .then((g) => setTopGroups(g.slice(0, 4)))
+      .catch((err) => console.error("Process groups failed", err));
+    snapshotDetect()
+      .then(setSnapshotCap)
+      .catch((err) => console.error("Snapshot detection failed", err));
     runScan();
 
     let unlistenFn: (() => void) | null = null;
+    let cancelled = false;
     subscribeTelemetry((snapshot) => {
       setTelemetry(snapshot);
       setCpuHistory((prev) => [...prev.slice(-29), snapshot.cpu.aggregate_usage_percent]);
@@ -152,17 +168,24 @@ export default function App() {
       const diskPct =
         snapshot.disk && snapshot.disk.total_bytes > 0
           ? Number(((snapshot.disk.used_bytes / snapshot.disk.total_bytes) * 100).toFixed(1))
-          : 48.5;
+          : 0;
       setDiskHistory((prev) => [...prev.slice(-29), diskPct]);
       setNetHistory((prev) => [
         ...prev.slice(-29),
         snapshot.network.download_bytes_per_sec / 1024,
       ]);
     }).then((unlisten) => {
-      unlistenFn = unlisten;
+      // If unmount won the race against the async subscribe, unsubscribe
+      // immediately instead of leaking the listener.
+      if (cancelled) {
+        unlisten();
+      } else {
+        unlistenFn = unlisten;
+      }
     });
 
     return () => {
+      cancelled = true;
       if (unlistenFn) unlistenFn();
     };
   }, []);
@@ -221,9 +244,17 @@ export default function App() {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [agentOpen, commandPaletteOpen, diagnosticOpen, inspectingRule]);
 
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    return () => {
+      if (toastTimer.current) clearTimeout(toastTimer.current);
+    };
+  }, []);
+
   const triggerToast = (msg: string) => {
     setToastMsg(msg);
-    setTimeout(() => setToastMsg(null), 3500);
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToastMsg(null), 3500);
   };
 
   const formatBytes = (bytes: number): string => {
@@ -254,6 +285,12 @@ export default function App() {
       );
     } catch (err) {
       console.error("Scan failed", err);
+      // Drop the stale preview: its token no longer matches disk state,
+      // and executing against it would fail or clean the wrong set.
+      setScanSummary(null);
+      setSelectedRuleIds(new Set());
+      const msg = err instanceof Error ? err.message : String(err);
+      triggerToast(`Scan failed: ${msg}`);
       announce("System scan failed.");
     } finally {
       setScanning(false);
@@ -298,8 +335,10 @@ export default function App() {
         triggerToast(`Snapshot created via ${res.provider} (ID: ${res.id})`);
         announce(`Filesystem snapshot created successfully via ${res.provider}.`);
       } else {
-        triggerToast(`Snapshot notice: ${res.output_or_error || "Provider executed"}`);
-        announce("Snapshot completed.");
+        triggerToast(
+          `Snapshot failed: ${res.output_or_error || "Provider did not create a snapshot"}`
+        );
+        announce("Filesystem snapshot creation failed.");
       }
     } catch (err: unknown) {
       triggerToast(`Snapshot failed: ${err}`);
@@ -328,8 +367,8 @@ export default function App() {
       await runScan();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
-      triggerToast(`Clean notice: ${msg}`);
-      announce(`Clean notice: ${msg}`);
+      triggerToast(`Clean failed: ${msg}`);
+      announce(`Clean failed: ${msg}`);
     } finally {
       setCleaning(false);
     }
@@ -354,28 +393,30 @@ export default function App() {
 
   const totalReclaimable = scanSummary?.total_reclaimable_bytes ?? 0;
 
-  const cpuPercent = telemetry ? Math.round(telemetry.cpu.aggregate_usage_percent) : 24;
+  // No telemetry yet (or unavailable): show explicit unknowns, never
+  // invented readings.
+  const cpuPercent = telemetry ? Math.round(telemetry.cpu.aggregate_usage_percent) : 0;
   const memUsedGb = telemetry
     ? (telemetry.memory.used_bytes / (1024 * 1024 * 1024)).toFixed(1)
-    : "6.2";
+    : "—";
   const memTotalGb = telemetry
     ? Math.round(telemetry.memory.total_bytes / (1024 * 1024 * 1024))
-    : 16;
+    : 0;
   const diskUsedGb = telemetry?.disk
     ? Math.round(telemetry.disk.used_bytes / (1024 * 1024 * 1024))
-    : 312;
+    : 0;
   const diskTotalGb = telemetry?.disk
     ? Math.round(telemetry.disk.total_bytes / (1024 * 1024 * 1024))
-    : 512;
-  const diskPct = diskTotalGb > 0 ? Math.round((diskUsedGb / diskTotalGb) * 100) : 61;
-  const memPctNow = memTotalGb > 0 ? Math.round((Number(memUsedGb) / memTotalGb) * 100) : 39;
+    : 0;
+  const diskPct = diskTotalGb > 0 ? Math.round((diskUsedGb / diskTotalGb) * 100) : 0;
+  const memPctNow = memTotalGb > 0 ? Math.round((Number(memUsedGb) / memTotalGb) * 100) : 0;
 
   const tempC = telemetry?.cpu.temperature_celsius
     ? `${Math.round(telemetry.cpu.temperature_celsius)}°C`
-    : "48°C";
+    : "—";
   const netDownKb = telemetry
     ? `${Math.round(telemetry.network.download_bytes_per_sec / 1024)} KB/s`
-    : "420 KB/s";
+    : "—";
 
   const navItems: SidebarNavItem[] = [
     { id: "dash", label: "Dashboard", icon: <Activity className="size-4" /> },
@@ -495,7 +536,7 @@ export default function App() {
                       positive: health.score >= 65,
                       comparison: `${health.deductions.length} deductions`,
                     }}
-                    sparklineData={[94, 92, 91, 90, 88, 87, health.score]}
+                    sparklineData={[health.score]}
                     sparklinePositive={health.score >= 65}
                   />
 
@@ -869,8 +910,12 @@ export default function App() {
           isOpen={diagnosticOpen}
           onClose={() => setDiagnosticOpen(false)}
           onRefreshTelemetry={() => {
-            getTelemetrySnapshot().then(setTelemetry).catch(() => {});
-            getHealthScore().then(setHealth).catch(() => {});
+            getTelemetrySnapshot()
+              .then(setTelemetry)
+              .catch((err) => console.error("Telemetry refresh failed", err));
+            getHealthScore()
+              .then(setHealth)
+              .catch((err) => console.error("Health refresh failed", err));
           }}
         />
 

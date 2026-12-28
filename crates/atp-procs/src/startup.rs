@@ -207,7 +207,17 @@ impl ConfigLeftoverFinder {
     /// This is deliberately conservative: it reports candidates and lets the
     /// user confirm, because a directory can be hand-crafted data.
     pub fn find() -> Result<Vec<ConfigLeftover>, CoreError> {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+        // Without `HOME` there is no user config tree to scan; falling back
+        // to `/tmp` would report unrelated temp directories as leftovers.
+        let home = std::env::var("HOME").map_err(|_| {
+            CoreError::new(
+                ErrorKind::Monitor,
+                "procs.no_home",
+                false,
+                "HOME is not set, so application leftovers cannot be located.",
+                None,
+            )
+        })?;
         let home = std::path::PathBuf::from(home);
 
         let candidates = Self::collect_installed_ids();
@@ -260,14 +270,22 @@ impl ConfigLeftoverFinder {
         dir_name
     }
 
-    /// True when any installed package id contains the candidate token.
+    /// True when an installed package id *equals* the candidate token, or
+    /// equals its last reverse-domain segment (and vice versa).
+    ///
+    /// Substring matching suppressed real leftovers whenever any installed
+    /// package merely contained a short token — a `git` config dir was
+    /// "explained" by `github-cli`, an `ssh` dir by `openssh-client`, and so
+    /// on. Equality on the full id or its final segment keeps the
+    /// reverse-domain convenience without the false matches.
     fn package_installed(candidate: &str, installed: &[String]) -> bool {
         let needle = candidate.to_lowercase();
         let last = needle.rsplit('.').next().unwrap_or(&needle);
 
         installed.iter().any(|pkg| {
             let p = pkg.to_lowercase();
-            p.contains(&needle) || (!last.is_empty() && p.contains(last))
+            let p_last = p.rsplit('.').next().unwrap_or(&p);
+            p == needle || p_last == needle || (!last.is_empty() && (p == last || p_last == last))
         })
     }
 
@@ -306,13 +324,25 @@ impl ConfigLeftoverFinder {
     }
 
     fn dir_size(path: &std::path::Path) -> u64 {
+        // Bounded walk: a leftover dir can hold a huge tree, and this runs
+        // synchronously inside a Tauri command. Past the entry budget the
+        // partial total is still a useful "large" signal for sorting.
+        const MAX_ENTRIES: usize = 200_000;
         let mut total = 0;
+        let mut visited = 0usize;
         let mut stack = vec![path.to_path_buf()];
         while let Some(dir) = stack.pop() {
+            if visited >= MAX_ENTRIES {
+                break;
+            }
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;
             };
             for entry in entries.flatten() {
+                visited += 1;
+                if visited >= MAX_ENTRIES {
+                    break;
+                }
                 let child = entry.path();
                 if let Ok(meta) = std::fs::symlink_metadata(&child) {
                     if meta.is_dir() {
@@ -389,6 +419,13 @@ mod tests {
         assert!(!ConfigLeftoverFinder::package_installed(
             "org.acme.ghost",
             &installed
+        ));
+
+        // Substring lookalikes must not suppress a real leftover: a `fire`
+        // directory is not explained by the `firefox` package.
+        assert!(!ConfigLeftoverFinder::package_installed("fire", &installed));
+        assert!(!ConfigLeftoverFinder::package_installed(
+            "mozilla", &installed
         ));
     }
 

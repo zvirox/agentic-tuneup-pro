@@ -108,6 +108,11 @@ pub struct Plan {
     pub user_intent: String,
     pub steps: Vec<Step>,
     pub total_disk_delta_bytes: i64,
+    /// True when the configured LLM planner failed and the offline
+    /// heuristic planner produced this plan instead. Recorded (rather
+    /// than silently substituting) so the UI/audit can say so.
+    #[serde(default)]
+    pub planner_fallback: bool,
 }
 
 impl Plan {
@@ -117,6 +122,7 @@ impl Plan {
             user_intent: user_intent.into(),
             steps: Vec::new(),
             total_disk_delta_bytes: 0,
+            planner_fallback: false,
         }
     }
 

@@ -207,7 +207,7 @@ pub fn default_mcp_tools() -> Vec<McpToolDefinition> {
         McpToolDefinition {
             name: "tuneup.purge_quarantine".into(),
             description:
-                "Permanently deletes quarantined files for a specific session or expired after seven days"
+                "Permanently deletes quarantined files for a specific session or expired after seven days. Requires the signatureToken returned by tuneup.clean_junk for that session."
                     .into(),
             risk_tier: 3,
             parameters: serde_json::json!({
@@ -215,7 +215,8 @@ pub fn default_mcp_tools() -> Vec<McpToolDefinition> {
                 "properties": {
                     "sessionId": { "type": "string" },
                     "signatureToken": { "type": "string" }
-                }
+                },
+                "required": ["signatureToken"]
             }),
         },
         McpToolDefinition {
@@ -251,7 +252,10 @@ pub fn default_mcp_tools() -> Vec<McpToolDefinition> {
                         "type": "array",
                         "items": { "type": "string" }
                     },
-                    "backend": { "type": "string" }
+                    "backend": {
+                        "type": "string",
+                        "enum": ["flatpak", "apt", "pacman", "dnf", "zypper", "snap", "native", "all"]
+                    }
                 },
                 "required": ["packageIds"]
             }),
@@ -288,9 +292,10 @@ pub fn default_mcp_tools() -> Vec<McpToolDefinition> {
                     },
                     "backend": { "type": "string" },
                     "packageId": { "type": "string" },
+                    "planToken": { "type": "string" },
                     "approvalToken": { "type": "string" }
                 },
-                "required": ["action", "backend", "approvalToken"]
+                "required": ["action", "backend", "approvalToken", "planToken"]
             }),
         },
         McpToolDefinition {

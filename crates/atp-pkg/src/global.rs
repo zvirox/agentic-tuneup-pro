@@ -3,8 +3,10 @@
 //! `cargo install`, `npm -g` and `pipx` install into the user's home directory
 //! and are invisible to the distro package manager, so packages orphaned there
 //! never show up in an `apt`/`pacman` audit. They are read-only backends here:
-//! ATP lists them and reports what is out of date, and mutations still go
-//! through the privileged helper like every other backend.
+//! ATP lists them and previews changes, but never executes them — running a
+//! user-level install as root would write into root's home, so the manager
+//! refuses execution for these backends and the user runs the tool's own
+//! command instead.
 
 use crate::backend::{PackageBackend, PackageInfo, PackagePlan, PackageUpdate};
 use async_trait::async_trait;
@@ -196,13 +198,6 @@ impl PackageBackend for GlobalBackend {
     }
 
     async fn check_updates(&self) -> Result<Vec<PackageUpdate>, CoreError> {
-        let args: &[&str] = match self.tool {
-            GlobalTool::Cargo => &["install-update", "--list", "--allow-no-checkout"],
-            GlobalTool::Npm => &["outdated", "-g", "--parseable"],
-            GlobalTool::Pipx => &["list", "--short"],
-        };
-        let _ = args;
-
         // None of the three can report an available *version* without either
         // network access or a stale-on-purpose flag, so ATP reports the fact
         // rather than inventing numbers. The user runs the manager's own
@@ -253,12 +248,8 @@ impl GlobalBackend {
                 vec![package_id.into()]
             },
             download_bytes: 0,
-            // A global binary is a few MB at most; the estimate is labelled as such.
-            disk_delta_bytes: if action == "remove" {
-                -8_000_000
-            } else {
-                8_000_000
-            },
+            // Size is not measured for user-level installs; report unknown.
+            disk_delta_bytes: 0,
             requires_polkit: false,
         }
     }
@@ -268,7 +259,6 @@ impl GlobalBackend {
 mod tests {
     use super::*;
 
-    #[test]
     #[test]
     fn test_parse_npm_parseable_paths() {
         // Registry installs carry a version; locally linked ones print none,

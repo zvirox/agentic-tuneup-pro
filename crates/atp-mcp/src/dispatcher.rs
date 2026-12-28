@@ -5,17 +5,44 @@ use atp_cleaner::{CleanerExecutor, ParallelScanner, RuleEngine};
 use atp_core::{CoreError, ErrorKind};
 use atp_monitor::{HealthScore, Sampler};
 use atp_safety::{AuditStore, QuarantineStore};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
+
+/// How long a prepared package plan / purge token stays valid.
+const TOKEN_TTL: Duration = Duration::from_secs(600);
+/// Backends `tuneup.remove_packages` may name. Execution resolves `native`
+/// and `all` through the package manager; anything else is rejected at
+/// prepare time instead of failing obscurely at the helper.
+const KNOWN_BACKENDS: [&str; 8] = [
+    "flatpak", "apt", "pacman", "dnf", "zypper", "snap", "native", "all",
+];
+
+/// A package plan prepared by `remove_packages`/`purge_orphans`, bound to
+/// the exact action/backend/targets it was prepared for. The token is
+/// server-issued, random, single-use, and expiring — possession of it (plus
+/// an approval token) is what execution checks, replacing the old
+/// deterministic hash of public fields that anyone could recompute.
+struct PreparedPackagePlan {
+    /// Helper action this plan authorizes: `remove` or `autoremove`.
+    action: String,
+    backend: String,
+    targets: Vec<String>,
+    expires: Instant,
+}
 
 /// Central dispatcher for MCP and Starship JSON-RPC requests.
 pub struct McpDispatcher {
     previews: atp_cleaner::Previews,
     active_tokens: Arc<RwLock<HashMap<String, CancellationToken>>>,
+    package_plans: Arc<RwLock<HashMap<String, PreparedPackagePlan>>>,
+    /// signatureToken -> (bound session id, expiry). Minted by `clean_junk`
+    /// for the session it created; required by `purge_quarantine`.
+    purge_tokens: Arc<RwLock<HashMap<String, (Option<String>, Instant)>>>,
+    anon_counter: Arc<AtomicU64>,
 }
 
 impl Default for McpDispatcher {
@@ -29,7 +56,34 @@ impl McpDispatcher {
         Self {
             previews: atp_cleaner::Previews::default(),
             active_tokens: Arc::new(RwLock::new(HashMap::new())),
+            package_plans: Arc::new(RwLock::new(HashMap::new())),
+            purge_tokens: Arc::new(RwLock::new(HashMap::new())),
+            anon_counter: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Mints an unguessable token (128 bits from `/dev/urandom`).
+    fn mint_token() -> String {
+        use std::io::Read;
+        let mut bytes = [0u8; 16];
+        if std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut bytes))
+            .is_ok()
+        {
+            format!("{:032x}", u128::from_ne_bytes(bytes))
+        } else {
+            format!("{:032x}", fastrand::u128(..))
+        }
+    }
+
+    fn invalid_signature(why: &str) -> CoreError {
+        CoreError::new(
+            ErrorKind::Safety,
+            "safety.invalid_signature_token",
+            false,
+            format!("Execution rejected: {why}"),
+            None,
+        )
     }
 
     /// Dispatches an incoming JSON-RPC request and returns the serialized response.
@@ -99,10 +153,18 @@ impl McpDispatcher {
             .unwrap_or(30_000);
 
         let cancel_token = CancellationToken::new();
-        let call_key = req_id
-            .as_ref()
-            .map(|id| id.to_string())
-            .unwrap_or_else(|| tool_name.to_string());
+        // Anonymous calls (no JSON-RPC id) get a unique key: keying them by
+        // tool name let concurrent calls overwrite each other's cancel
+        // tokens in `active_tokens`.
+        let call_key = req_id.as_ref().map_or_else(
+            || {
+                format!(
+                    "anon-{}-{tool_name}",
+                    self.anon_counter.fetch_add(1, Ordering::SeqCst)
+                )
+            },
+            |id| id.to_string(),
+        );
 
         {
             let mut tokens = self.active_tokens.write().await;
@@ -292,11 +354,9 @@ impl McpDispatcher {
                     .ok_or_else(|| CoreError::mcp("mcp.invalid_arguments", "Invalid rule ID"))
             })
             .collect::<Result<_, _>>()?;
-        let preview = self.previews.take(
-            args["previewId"].as_str().unwrap_or_default(),
-            &rule_ids_strings,
-        )?;
 
+        // Validate before consuming the preview: a rejected call must not
+        // burn the client's one-shot preview token.
         if rule_ids_strings.is_empty() {
             return Err(CoreError::new(
                 ErrorKind::Mcp,
@@ -306,6 +366,11 @@ impl McpDispatcher {
                 None,
             ));
         }
+
+        let preview = self.previews.take(
+            args["previewId"].as_str().unwrap_or_default(),
+            &rule_ids_strings,
+        )?;
 
         let engine = RuleEngine::discover_and_load()?;
         let q_store = QuarantineStore::default_store();
@@ -320,6 +385,19 @@ impl McpDispatcher {
             "mcp",
         )?;
 
+        // Mint the single-use signature token `purge_quarantine` requires
+        // for this exact session. (It used to accept any token, including
+        // none, before permanently deleting data.)
+        let purge_token = Self::mint_token();
+        {
+            let mut tokens = self.purge_tokens.write().await;
+            tokens.retain(|_, (_, exp)| *exp > Instant::now());
+            tokens.insert(
+                purge_token.clone(),
+                (Some(output.session_id.clone()), Instant::now() + TOKEN_TTL),
+            );
+        }
+
         Ok(serde_json::json!({
             "status": "success",
             "sessionId": output.session_id,
@@ -329,6 +407,7 @@ impl McpDispatcher {
             "filesMoved": output.files_count,
             "quarantinePath": output.quarantine_path.to_string_lossy(),
             "undoAvailable":output.files_count>0,
+            "purgeToken": purge_token,
         }))
     }
 
@@ -392,14 +471,43 @@ impl McpDispatcher {
         &self,
         args: &serde_json::Value,
     ) -> Result<serde_json::Value, CoreError> {
+        // Tier 3 permanent deletion requires the server-issued signature
+        // token from `clean_junk`, bound to this session. The schema has
+        // advertised `signatureToken` all along; it is now verified.
+        let session_arg = match args.get("sessionId") {
+            Some(v) => Some(v.as_str().ok_or_else(|| {
+                CoreError::mcp("mcp.invalid_arguments", "sessionId must be a string")
+            })?),
+            None => None,
+        };
+        let presented = args
+            .get("signatureToken")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let bound = {
+            let mut tokens = self.purge_tokens.write().await;
+            tokens
+                .remove(presented)
+                .filter(|(_, exp)| *exp > Instant::now())
+        };
+        let Some((bound_session, _)) = bound else {
+            return Err(Self::invalid_signature(
+                "purge_quarantine requires the signatureToken returned by tuneup.clean_junk for this session.",
+            ));
+        };
+        if let (Some(bound), Some(requested)) = (&bound_session, session_arg)
+            && bound != requested
+        {
+            return Err(Self::invalid_signature(
+                "signatureToken was issued for a different quarantine session.",
+            ));
+        }
+
         let q_store = QuarantineStore::default_store();
         let audit_store = AuditStore::default_store()?;
 
-        let (count, bytes) = match args.get("sessionId") {
-            Some(v) => {
-                let id = v.as_str().ok_or_else(|| {
-                    CoreError::mcp("mcp.invalid_arguments", "sessionId must be a string")
-                })?;
+        let (count, bytes) = match session_arg {
+            Some(id) => {
                 let result = audit_store.purge(&q_store, "mcp", id, false)?;
                 (usize::from(result.is_some()), result.unwrap_or_default())
             }
@@ -427,11 +535,14 @@ impl McpDispatcher {
             .processes()
             .iter()
             .map(|(pid, proc_info)| {
+                let disk = proc_info.disk_usage();
                 serde_json::json!({
                     "pid": pid.as_u32(),
                     "name": proc_info.name().to_string_lossy(),
                     "cpuPercent": proc_info.cpu_usage(),
                     "memoryBytes": proc_info.memory(),
+                    // I/O counters since the last refresh (0 on a first sample).
+                    "diskBytes": disk.read_bytes + disk.written_bytes,
                 })
             })
             .collect();
@@ -441,6 +552,12 @@ impl McpDispatcher {
                 let m_a = a.get("memoryBytes").and_then(|v| v.as_u64()).unwrap_or(0);
                 let m_b = b.get("memoryBytes").and_then(|v| v.as_u64()).unwrap_or(0);
                 m_b.cmp(&m_a)
+            });
+        } else if sort_by == "disk" {
+            procs.sort_by(|a, b| {
+                let d_a = a.get("diskBytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                let d_b = b.get("diskBytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                d_b.cmp(&d_a)
             });
         } else {
             procs.sort_by(|a, b| {
@@ -484,7 +601,62 @@ impl McpDispatcher {
             ));
         }
 
-        atp_procs::ProcessManager::send_signal(pid, libc::SIGTERM)?;
+        // `killTree` was advertised in the schema but ignored: honor it by
+        // signalling the whole descendant tree (deepest first).
+        let kill_tree = args
+            .get("killTree")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let mut targets = vec![pid];
+        if kill_tree {
+            let mut descendants = Self::descendant_pids(pid);
+            descendants.reverse();
+            targets.extend(descendants);
+        }
+
+        let mut signal_failures = Vec::new();
+        for target in &targets {
+            if let Err(e) = atp_procs::ProcessManager::send_signal(*target, libc::SIGTERM) {
+                signal_failures.push(format!("{target}: {}", e.user_message));
+            }
+        }
+        if !signal_failures.is_empty() && targets.len() == 1 {
+            return Err(CoreError::new(
+                ErrorKind::Mcp,
+                "mcp.kill_signal_failed",
+                true,
+                format!("Could not signal PID {pid}: {}", signal_failures.join("; ")),
+                None,
+            ));
+        }
+
+        // Verify instead of declaring victory: a process that ignores
+        // SIGTERM (or belongs to another user) must not be reported dead.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Self::process_alive(pid) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        if Self::process_alive(pid) {
+            if let Ok(audit_store) = AuditStore::default_store() {
+                let _ = audit_store.record(
+                    "mcp",
+                    "procs.kill_process",
+                    &pid.to_string(),
+                    3,
+                    "failure",
+                    r#"{"signal":"SIGTERM","via":"mcp","error":"process did not exit"}"#,
+                );
+            }
+            return Err(CoreError::new(
+                ErrorKind::Mcp,
+                "mcp.kill_unconfirmed",
+                true,
+                format!(
+                    "Sent SIGTERM to PID {pid} but the process did not exit within 500ms; it may ignore SIGTERM or need the privileged helper."
+                ),
+                Some(serde_json::json!({ "pid": pid, "killTree": kill_tree })),
+            ));
+        }
 
         if let Ok(audit_store) = AuditStore::default_store() {
             let _ = audit_store.record(
@@ -493,7 +665,13 @@ impl McpDispatcher {
                 &pid.to_string(),
                 3,
                 "success",
-                r#"{"signal":"SIGTERM","via":"mcp"}"#,
+                &serde_json::json!({
+                    "signal": "SIGTERM",
+                    "via": "mcp",
+                    "killTree": kill_tree,
+                    "targets": targets.len(),
+                })
+                .to_string(),
             );
         }
 
@@ -501,7 +679,61 @@ impl McpDispatcher {
             "status": "terminated",
             "pid": pid,
             "signal": "SIGTERM",
+            "killTree": kill_tree,
+            "targetsSignalled": targets.len(),
+            "verified": true,
         }))
+    }
+
+    /// All descendants of `root` (excluding `root`), via one `/proc` scan.
+    fn descendant_pids(root: u32) -> Vec<u32> {
+        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                    continue;
+                };
+                let Some(rest) = stat.rsplit_once(')').map(|(head, tail)| (head, tail)) else {
+                    continue;
+                };
+                let mut fields = rest.1.split_whitespace();
+                let _state = fields.next();
+                let Some(ppid) = fields.next().and_then(|f| f.parse::<u32>().ok()) else {
+                    continue;
+                };
+                // The pid is the first token of the stat line (the comm in
+                // between may contain spaces, which is why ppid is parsed
+                // from after the last `)` above).
+                let Some(pid) = stat
+                    .split_whitespace()
+                    .next()
+                    .and_then(|f| f.parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                children.entry(ppid).or_default().push(pid);
+            }
+        }
+        let mut out = Vec::new();
+        let mut stack = children.get(&root).cloned().unwrap_or_default();
+        while let Some(pid) = stack.pop() {
+            if let Some(kids) = children.get(&pid) {
+                stack.extend(kids.iter().copied());
+            }
+            out.push(pid);
+        }
+        out
+    }
+
+    /// True when `pid` exists and is not a zombie.
+    fn process_alive(pid: u32) -> bool {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some(rest) = stat.rsplit_once(')') else {
+            return false;
+        };
+        rest.1.split_whitespace().next() != Some("Z")
     }
 
     async fn tool_get_audit_log(
@@ -525,37 +757,27 @@ impl McpDispatcher {
 
     async fn tool_list_packages(
         &self,
-        _args: &serde_json::Value,
+        args: &serde_json::Value,
     ) -> Result<serde_json::Value, CoreError> {
-        // Query flatpak if available on the system
-        let mut packages = Vec::new();
+        // All active backends (flatpak, native, snap, user-level), honoring
+        // the advertised `backendFilter` — the old implementation queried
+        // flatpak only and ignored the filter entirely.
+        let backend_filter = args.get("backendFilter").and_then(|v| v.as_str());
+        let manager = atp_pkg::PackageManagerManager::new();
+        let installed = manager.list_all_installed(backend_filter).await?;
 
-        if let Ok(output) = tokio::process::Command::new("flatpak")
-            .args(["list", "--app", "--columns=application,name,version,size"])
-            .output()
-            .await
-        {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                for line in stdout.lines() {
-                    let parts: Vec<&str> = line.split('\t').collect();
-                    if !parts.is_empty() && !parts[0].trim().is_empty() {
-                        let id = parts[0].trim().to_string();
-                        let name = parts.get(1).map(|s| s.trim()).unwrap_or(&id).to_string();
-                        let version = parts.get(2).map(|s| s.trim()).unwrap_or("").to_string();
-                        let size = parts.get(3).map(|s| s.trim()).unwrap_or("").to_string();
-
-                        packages.push(serde_json::json!({
-                            "id": id,
-                            "name": name,
-                            "version": version,
-                            "size": size,
-                            "backend": "flatpak",
-                        }));
-                    }
-                }
-            }
-        }
+        let packages: Vec<serde_json::Value> = installed
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "id": p.id,
+                    "name": p.name,
+                    "version": p.version,
+                    "size": p.size_bytes,
+                    "backend": p.backend,
+                })
+            })
+            .collect();
 
         Ok(serde_json::json!({
             "packages": packages,
@@ -564,41 +786,25 @@ impl McpDispatcher {
     }
 
     async fn tool_list_orphans(&self) -> Result<serde_json::Value, CoreError> {
-        let mut orphans = Vec::new();
+        // Real orphan audits per backend (flatpak dry-run unused runtimes,
+        // pacman/apt/dnf unneeded deps, …). The old implementation listed
+        // *every* flatpak runtime as an orphan without checking whether an
+        // installed app referenced it.
+        let manager = atp_pkg::PackageManagerManager::new();
+        let found = manager.audit_all_orphans().await?;
 
-        // Flatpak reports runtime footprints in its `size` column; when the
-        // installed flatpak build is too old to support it, fall back to the
-        // legacy column set so the listing still succeeds without sizes.
-        const COLUMNS: [&str; 2] = ["application,name,version,size", "application,name,version"];
-
-        for columns in COLUMNS {
-            let Ok(output) = tokio::process::Command::new("flatpak")
-                .args(["list", "--runtime", &format!("--columns={columns}")])
-                .output()
-                .await
-            else {
-                continue;
-            };
-            if !output.status.success() {
-                continue;
-            }
-
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            for line in stdout.lines() {
-                let parts: Vec<&str> = line.split('\t').collect();
-                if !parts.is_empty() && !parts[0].trim().is_empty() {
-                    let size_bytes = parts.get(3).and_then(|s| parse_size_bytes(s));
-                    orphans.push(serde_json::json!({
-                        "id": parts[0].trim(),
-                        "name": parts.get(1).map(|s| s.trim()).unwrap_or(""),
-                        "backend": "flatpak",
-                        "reason": "Unreferenced runtime",
-                        "size_bytes": size_bytes,
-                    }));
-                }
-            }
-            break;
-        }
+        let orphans: Vec<serde_json::Value> = found
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "id": p.id,
+                    "name": p.name,
+                    "backend": p.backend,
+                    "reason": p.summary,
+                    "size_bytes": p.size_bytes,
+                })
+            })
+            .collect();
 
         Ok(serde_json::json!({
             "orphans": orphans,
@@ -626,16 +832,41 @@ impl McpDispatcher {
             .get("backend")
             .and_then(|v| v.as_str())
             .unwrap_or("flatpak");
+        if !KNOWN_BACKENDS.contains(&backend) {
+            return Err(CoreError::new(
+                ErrorKind::Mcp,
+                "mcp.invalid_arguments",
+                false,
+                format!("Unknown backend '{backend}' for tuneup.remove_packages."),
+                Some(serde_json::json!({ "backend": backend })),
+            ));
+        }
+        let targets: Vec<String> = package_ids
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        if targets.is_empty() || targets.len() != package_ids.len() {
+            return Err(CoreError::new(
+                ErrorKind::Mcp,
+                "mcp.invalid_arguments",
+                false,
+                "'packageIds' must be a non-empty array of strings.",
+                None,
+            ));
+        }
 
         // Tier 3: only declared here, executed by the caller once a human
         // approval token is presented to `tuneup.execute_package_plan`.
+        let token = self
+            .store_package_plan("remove", backend, targets.clone())
+            .await;
         Ok(serde_json::json!({
             "status": "prepared",
             "requiresApproval": true,
             "riskTier": 3,
             "backend": backend,
             "targetPackages": package_ids,
-            "planToken": self.plan_token("remove_packages", backend, &serde_json::json!(package_ids)),
+            "planToken": token,
         }))
     }
 
@@ -647,14 +878,50 @@ impl McpDispatcher {
             .get("backend")
             .and_then(|v| v.as_str())
             .unwrap_or("flatpak");
+        if !matches!(backend, "flatpak" | "native" | "all") {
+            return Err(CoreError::new(
+                ErrorKind::Mcp,
+                "mcp.invalid_arguments",
+                false,
+                format!(
+                    "Unknown backend '{backend}' for tuneup.purge_orphans (flatpak, native or all)."
+                ),
+                Some(serde_json::json!({ "backend": backend })),
+            ));
+        }
 
+        let token = self
+            .store_package_plan("autoremove", backend, Vec::new())
+            .await;
         Ok(serde_json::json!({
             "status": "prepared",
             "requiresApproval": true,
             "riskTier": 3,
             "backend": backend,
-            "planToken": self.plan_token("purge_orphans", backend, &serde_json::json!([])),
+            "planToken": token,
         }))
+    }
+
+    /// Stores a prepared plan and returns its single-use token.
+    async fn store_package_plan(
+        &self,
+        action: &str,
+        backend: &str,
+        targets: Vec<String>,
+    ) -> String {
+        let token = Self::mint_token();
+        let mut plans = self.package_plans.write().await;
+        plans.retain(|_, p| p.expires > Instant::now());
+        plans.insert(
+            token.clone(),
+            PreparedPackagePlan {
+                action: action.to_string(),
+                backend: backend.to_string(),
+                targets,
+                expires: Instant::now() + TOKEN_TTL,
+            },
+        );
+        token
     }
 
     /// Executes a package plan a human approved.
@@ -684,6 +951,43 @@ impl McpDispatcher {
             ));
         }
 
+        // The plan token is mandatory, server-issued, single-use, and bound
+        // to the prepared action/backend/targets. (Previously any non-empty
+        // string passed as `approvalToken` authorized execution, and the
+        // advertised `planToken` was never even read.)
+        let presented_token = args.get("planToken").and_then(|v| v.as_str()).unwrap_or("");
+        let prepared = {
+            let mut plans = self.package_plans.write().await;
+            plans.remove(presented_token)
+        };
+        let Some(prepared) = prepared else {
+            return Err(Self::invalid_signature(
+                "Executing a package plan requires a valid planToken issued by tuneup.remove_packages or tuneup.purge_orphans.",
+            ));
+        };
+        if prepared.expires <= Instant::now() {
+            return Err(Self::invalid_signature(
+                "planToken has expired; prepare the plan again.",
+            ));
+        }
+        let action_matches = prepared.action == action
+            || (prepared.action == "autoremove" && action == "purge_orphans");
+        if !action_matches || prepared.backend != backend {
+            return Err(Self::invalid_signature(
+                "planToken does not match the requested action/backend.",
+            ));
+        }
+        let target_matches = if prepared.action == "remove" {
+            prepared.targets.iter().any(|t| t == package_id)
+        } else {
+            package_id.is_empty()
+        };
+        if !target_matches {
+            return Err(Self::invalid_signature(
+                "planToken does not cover the requested package target.",
+            ));
+        }
+
         let manager = atp_pkg::PackageManagerManager::new();
         let outcome = manager.execute_action(action, backend, package_id).await?;
 
@@ -704,15 +1008,6 @@ impl McpDispatcher {
             "package": outcome.package_name,
             "output": outcome.output,
         }))
-    }
-
-    /// Mints the opaque token a client must present back with its approval.
-    /// It encodes the intent, so a token minted for one action cannot be
-    /// replayed for another.
-    fn plan_token(&self, action: &str, backend: &str, targets: &serde_json::Value) -> String {
-        let raw = format!("{action}|{backend}|{targets}");
-        let digest = Sha256::digest(raw.as_bytes());
-        format!("plan_{:x}", digest)
     }
 }
 
@@ -935,7 +1230,7 @@ mod tests {
         assert_eq!(prepared["status"], "prepared");
         assert_eq!(prepared["requiresApproval"], true);
         let token = prepared["planToken"].as_str().expect("a plan token");
-        assert!(token.starts_with("plan_"), "token must be opaque: {token}");
+        assert_eq!(token.len(), 32, "token must be opaque 128-bit hex: {token}");
 
         // Executing without an approval token is refused before any D-Bus call.
         let err = dispatcher
@@ -949,19 +1244,88 @@ mod tests {
         assert_eq!(err.code, "safety.invalid_signature_token");
     }
 
-    #[test]
-    fn test_plan_tokens_are_bound_to_their_intent() {
+    #[tokio::test]
+    async fn test_plan_tokens_are_bound_to_their_intent() {
         let dispatcher = McpDispatcher::new();
-        let token = dispatcher.plan_token("remove_packages", "apt", &serde_json::json!(["a"]));
-        let other_action = dispatcher.plan_token("purge_orphans", "apt", &serde_json::json!(["a"]));
-        let other_target =
-            dispatcher.plan_token("remove_packages", "apt", &serde_json::json!(["b"]));
-        let other_backend =
-            dispatcher.plan_token("remove_packages", "dnf", &serde_json::json!(["a"]));
+        let token = dispatcher
+            .store_package_plan("remove", "apt", vec!["a".into()])
+            .await;
+        let other_action = dispatcher
+            .store_package_plan("autoremove", "apt", vec!["a".into()])
+            .await;
+        let other_target = dispatcher
+            .store_package_plan("remove", "apt", vec!["b".into()])
+            .await;
+        let other_backend = dispatcher
+            .store_package_plan("remove", "dnf", vec!["a".into()])
+            .await;
 
         assert_ne!(token, other_action);
         assert_ne!(token, other_target);
         assert_ne!(token, other_backend);
+
+        // A made-up approval token with no prepared plan must be refused
+        // before any helper/D-Bus call (the old code accepted any non-empty
+        // approvalToken).
+        let err = dispatcher
+            .tool_execute_package_plan(&serde_json::json!({
+                "action": "remove",
+                "backend": "apt",
+                "packageId": "a",
+                "approvalToken": "anything",
+                "planToken": "deadbeefdeadbeefdeadbeefdeadbeef"
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "safety.invalid_signature_token");
+
+        // The real token bound to package "a" must not authorize removing
+        // package "b", and the attempt consumes the token (single-use).
+        let err = dispatcher
+            .tool_execute_package_plan(&serde_json::json!({
+                "action": "remove",
+                "backend": "apt",
+                "packageId": "b",
+                "approvalToken": "anything",
+                "planToken": token
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "safety.invalid_signature_token");
+        let err = dispatcher
+            .tool_execute_package_plan(&serde_json::json!({
+                "action": "remove",
+                "backend": "apt",
+                "packageId": "a",
+                "approvalToken": "anything",
+                "planToken": token
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "safety.invalid_signature_token");
+    }
+
+    #[tokio::test]
+    async fn test_purge_quarantine_requires_clean_issued_token() {
+        let dispatcher = McpDispatcher::new();
+
+        // No token at all: irreversible deletion is refused.
+        let err = dispatcher
+            .tool_purge_quarantine(&serde_json::json!({ "sessionId": "whatever" }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "safety.invalid_signature_token");
+
+        // A fabricated token is refused too: only tokens minted by
+        // `clean_junk` for a real session are honored.
+        let err = dispatcher
+            .tool_purge_quarantine(&serde_json::json!({
+                "sessionId": "whatever",
+                "signatureToken": "deadbeefdeadbeefdeadbeefdeadbeef"
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "safety.invalid_signature_token");
     }
 
     #[tokio::test]

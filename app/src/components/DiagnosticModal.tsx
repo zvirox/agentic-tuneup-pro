@@ -33,6 +33,9 @@ export const DiagnosticModal: React.FC<DiagnosticModalProps> = ({
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [applyingAction, setApplyingAction] = useState<string | null>(null);
+  // Fixes change system state (kill, clean, renice), so the first click
+  // arms a confirmation instead of applying immediately.
+  const [confirmingId, setConfirmingId] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
 
   const fetchDiagnostics = async () => {
@@ -265,10 +268,26 @@ export const DiagnosticModal: React.FC<DiagnosticModalProps> = ({
                         <span className="text-xs text-[var(--text-muted)]">
                           {issue.remediation.description}
                         </span>
+                        {confirmingId === issue.id && (
+                          <LinearButton
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => setConfirmingId(null)}
+                          >
+                            <span>Cancel</span>
+                          </LinearButton>
+                        )}
                         <LinearButton
                           variant="primary"
                           size="sm"
-                          onClick={() => handleApplyFix(issue)}
+                          onClick={() => {
+                            if (confirmingId === issue.id) {
+                              setConfirmingId(null);
+                              void handleApplyFix(issue);
+                            } else {
+                              setConfirmingId(issue.id);
+                            }
+                          }}
                           disabled={
                             applyingAction === `${issue.id}_${issue.remediation.action_type}`
                           }
@@ -277,7 +296,9 @@ export const DiagnosticModal: React.FC<DiagnosticModalProps> = ({
                           <span>
                             {applyingAction === `${issue.id}_${issue.remediation.action_type}`
                               ? "Applying..."
-                              : issue.remediation.label}
+                              : confirmingId === issue.id
+                                ? "Confirm fix"
+                                : issue.remediation.label}
                           </span>
                         </LinearButton>
                       </div>
