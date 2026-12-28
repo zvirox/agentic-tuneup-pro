@@ -9,6 +9,26 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.1.0-beta.6] - 2026-12-28
+
+### Fixed
+- The privileged helper now enforces Polkit authorization on every method (fail-closed) instead of trusting any local caller. The packaged service installs to `/usr/libexec/atpd-helper`, runs as root, and is enabled on install; package-manager sandboxing that broke operations was removed.
+- Package execution and quarantine purge now require server-issued, single-use tokens bound to the prepared action/backend/targets or quarantine session. Agent risk tiers are computed server-side, approvals revalidate step state and tier, and rejecting a step invalidates its nonce. Bulk approval covers Tier 1 steps only.
+- Helper package commands corrected per backend: DNF is implemented, single-package updates no longer trigger full-system upgrades, no-target snap/zypper operations are rejected, and non-zero exits are reported as failures.
+- Pre-change snapshots fail closed: a Tier 3 package change aborts when no restore point can be created, instead of proceeding unprotected.
+- Cleanup no longer blocks every guarded path when `$HOME` itself contains a project marker file. The security audit's IPv6 parsing, loopback detection, and AppImage-running check are corrected.
+- Package backends no longer invent sizes or hide command failures behind empty lists. `native` resolves to the host distro backend (`apt`/`pacman`/`dnf`/`zypper`) for preparation and execution.
+- MCP `killTree`, `backendFilter`, and `sortBy: disk` are implemented as documented; process kills are verified and audited before success is reported. The MCP socket server caps request size and concurrent connections and fails closed without peer credentials.
+- The UI no longer seeds fabricated telemetry or history; load failures surface as errors instead of empty state. Diagnostic fixes require confirmation, `renice` failures are reported, and package update/purge flows execute real prepared plans per package/backend.
+- LLM planner failures are recorded on the plan (`planner_fallback`) and shown in the agent drawer instead of silently substituting the offline planner. The Ollama credential is only sent to loopback endpoints, and a failed keyring store clears the plaintext key from memory and returns an error.
+
+### Changed
+- Duplicate scans are bounded (file/hash limits) and run cancellable off-thread; startup leftover matching is exact instead of substring-based; `updates_brief` and treemap responses are cached for 60 seconds; repeated voice captures no longer leak forwarder tasks.
+- License metadata unified to `AGPL-3.0-or-later` across Cargo manifests, matching `LICENSE` and the README (the workspace previously declared Apache-2.0).
+
+### Removed
+- Retired packaging scripts (`scripts/build-packages.sh`, `scripts/test-distro-matrix.sh`) superseded by the nfpm-only release flow, and the tracked `brag-output/` render artifacts (now git-ignored).
+
 ## [0.1.0-beta.5] - 2026-12-14
 
 ### Fixed
